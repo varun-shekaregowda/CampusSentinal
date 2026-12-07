@@ -3,11 +3,112 @@ import time
 import numpy as np
 import collections
 import os
+import shutil
+import subprocess
 import multiprocessing as mp
 from ultralytics import YOLO
 from core.event_manager import event_manager
 from core.config_manager import config_manager
 import math
+
+
+def _find_ffmpeg_exe():
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def write_browser_playable_clip(frames, base_path_no_ext: str, fps: float = 25.0) -> str:
+    """
+    Encodes a list of BGR frames into a browser-playable MP4 (H.264 + faststart)
+    or WebM (VP8/VP9) using atomic temp-file replacement. Never uses mp4v.
+    Works for any clip length (>= 1 frame, no 30s minimum).
+    """
+    if not frames:
+        return ""
+
+    if fps is None or fps <= 0 or math.isnan(fps):
+        fps = 25.0
+
+    parent = os.path.dirname(base_path_no_ext)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    h, w = frames[0].shape[:2]
+
+    # 1. Preferred: FFmpeg H.264 (yuv420p + faststart) for universal Chrome/HTML5 playback
+    ffmpeg_exe = _find_ffmpeg_exe()
+    if ffmpeg_exe:
+        tmp_mp4 = f"{base_path_no_ext}.tmp.mp4"
+        final_mp4 = f"{base_path_no_ext}.mp4"
+        cmd = [
+            ffmpeg_exe, "-y",
+            "-f", "rawvideo",
+            "-vcodec", "rawvideo",
+            "-pix_fmt", "bgr24",
+            "-s", f"{w}x{h}",
+            "-r", f"{fps:.2f}",
+            "-i", "-",
+            "-an",
+            "-vcodec", "libx264",
+            "-pix_fmt", "yuv420p",
+            "-preset", "ultrafast",
+            "-movflags", "+faststart",
+            tmp_mp4,
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            for f in frames:
+                if f.shape[0] != h or f.shape[1] != w:
+                    f = cv2.resize(f, (w, h))
+                proc.stdin.write(f.tobytes())
+            proc.stdin.close()
+            proc.wait(timeout=30)
+            if proc.returncode == 0 and os.path.exists(tmp_mp4) and os.path.getsize(tmp_mp4) > 0:
+                os.replace(tmp_mp4, final_mp4)
+                return final_mp4.replace("\\", "/")
+        except Exception as e:
+            print(f"[CampusSentinel] FFmpeg clip encode fallback: {e}")
+        finally:
+            if os.path.exists(tmp_mp4):
+                try:
+                    os.remove(tmp_mp4)
+                except OSError:
+                    pass
+
+    # 2. Fallback: OpenCV browser-safe codecs only (avc1, VP80, VP90) — never mp4v
+    for fourcc_str, ext in [("avc1", ".mp4"), ("VP80", ".webm"), ("VP90", ".webm")]:
+        tmp_path = f"{base_path_no_ext}.tmp{ext}"
+        final_path = f"{base_path_no_ext}{ext}"
+        writer = cv2.VideoWriter(tmp_path, cv2.VideoWriter_fourcc(*fourcc_str), fps, (w, h))
+        if writer.isOpened():
+            try:
+                for f in frames:
+                    if f.shape[0] != h or f.shape[1] != w:
+                        f = cv2.resize(f, (w, h))
+                    writer.write(f)
+            finally:
+                writer.release()
+            if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 0:
+                os.replace(tmp_path, final_path)
+                return final_path.replace("\\", "/")
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+    return ""
 
 class MotionGator:
     """
@@ -61,135 +162,270 @@ class ExamMalpracticeAnalyzer:
     Evaluates 17-keypoint skeleton outputs from YOLOv8-Pose.
     Keypoint indices:
       0: Nose, 1: Left Eye, 2: Right Eye, 3: Left Ear, 4: Right Ear,
-      5: Left Shoulder, 6: Right Shoulder, 9: Left Wrist, 10: Right Wrist
+      5: Left Shoulder, 6: Right Shoulder, 9: Left Wrist, 10: Right Wrist,
+      13: Left Knee, 14: Right Knee, 15: Left Ankle, 16: Right Ankle
     """
-    def __init__(self, fps=25, trigger_sec=2.5):
+    # Perspective-Aware Single-Invigilator Roaming Tracker Thresholds (1280x720 frame)
+    SHOW_INVIGILATOR_BADGE = True
+    MIN_STEP_DIST_PX = 4.0
+    STANDING_ASPECT_RATIO = 1.55
+    STANDING_MIN_HEIGHT_PX = 120.0
+    INVIGILATOR_MIN_SPAN_PX = 45.0
+    INVIGILATOR_MIN_HEIGHT_GROWTH_PX = 55.0
+    INVIGILATOR_MIN_PATH_PX = 60.0
+    INVIGILATOR_MIN_STANDING_RATIO = 0.60
+    INVIGILATOR_MIN_SEEN_FRAMES = 8
+    INVIGILATOR_TIMEOUT_SEC = 6.0
+    TRACK_STALE_TIMEOUT_SEC = 15.0
+
+    FLICKER_GRACE_SEC = 0.25
+    DECAY_RATE = 1.0
+
+    def __init__(self, fps=25, trigger_sec=1.8):
         self.fps = fps
+        self.trigger_sec = float(trigger_sec)
         self.trigger_threshold = int(fps * trigger_sec)
-        self.student_trackers = {} # track_id -> suspicion_counter
+        self.student_trackers = {} # track_id -> accumulated suspicion seconds (float)
         self.student_reasons = {}  # track_id -> list of reasons
+        self.student_baseline_offset = {} # track_id -> {"baseline": float, "frames": int}
+        self.student_last_suspicious_time = {} # track_id -> float timestamp
+        self.student_last_eval_time = {}       # track_id -> float timestamp
+        self.confirmed_malpractice_ids = set()  # track_id locked in Red until cleared
 
-    def analyze_student(self, track_id: int, keypoints: np.ndarray, confidences: np.ndarray, box=None, camera_angle: str = "REAR") -> dict:
-        if track_id not in self.student_trackers:
-            self.student_trackers[track_id] = 0
+        # Strictly one active roaming invigilator per camera
+        self.active_invigilator_id = None
+        self.invigilator_last_seen = 0.0
+        self.track_roaming_state = {} # track_id -> roaming & posture metrics
 
-        # Standing vs. Sitting Filter (Teacher / Invigilator Detection)
-        if box is not None:
+    def update_invigilator_tracker(self, tracks_info, now: float = None):
+        """
+        Perspective-aware roaming & posture tracker.
+        Tracks bottom-center foot span, bounding-box height growth (for aisle walking
+        toward/away from camera), and standing ratio to lock at most ONE invigilator.
+        """
+        if now is None:
+            now = time.time()
+
+        visible_ids = set()
+        for item in tracks_info:
+            if len(item) == 3:
+                track_id, box, confs = item
+            else:
+                track_id, box = item
+                confs = None
+
+            tid = int(track_id)
+            visible_ids.add(tid)
             x1, y1, x2, y2 = box
-            width = max(1.0, float(x2 - x1))
-            height = max(1.0, float(y2 - y1))
-            if height > 1.7 * width and height > 130:
-                self.student_trackers[track_id] = 0
-                self.student_reasons.pop(track_id, None)
-                return {
-                    "track_id": track_id,
-                    "suspicion_level": 0.0,
-                    "is_malpractice": False,
-                    "is_invigilator": True,
-                    "reasons": []
+            bw = max(1.0, float(x2 - x1))
+            bh = max(1.0, float(y2 - y1))
+            cx = (float(x1) + float(x2)) / 2.0
+            foot_y = float(y2)
+
+            lower_legs_visible = False
+            if confs is not None and len(confs) >= 17:
+                lower_legs_visible = any(float(confs[k]) > 0.35 for k in (13, 14, 15, 16))
+
+            is_standing = (
+                (bh / bw >= self.STANDING_ASPECT_RATIO and bh >= self.STANDING_MIN_HEIGHT_PX)
+                or (lower_legs_visible and bh >= self.STANDING_MIN_HEIGHT_PX)
+            )
+
+            st = self.track_roaming_state.get(tid)
+            if st is None:
+                self.track_roaming_state[tid] = {
+                    "min_cx": cx,
+                    "max_cx": cx,
+                    "min_y2": foot_y,
+                    "max_y2": foot_y,
+                    "min_h": bh,
+                    "max_h": bh,
+                    "last_foot_pos": (cx, foot_y),
+                    "path_length": 0.0,
+                    "standing_frames": 1 if is_standing else 0,
+                    "seen_frames": 1,
+                    "last_seen": now,
                 }
+            else:
+                st["min_cx"] = min(st["min_cx"], cx)
+                st["max_cx"] = max(st["max_cx"], cx)
+                st["min_y2"] = min(st["min_y2"], foot_y)
+                st["max_y2"] = max(st["max_y2"], foot_y)
+                st["min_h"] = min(st["min_h"], bh)
+                st["max_h"] = max(st["max_h"], bh)
+                st["seen_frames"] += 1
+                if is_standing:
+                    st["standing_frames"] += 1
+                st["last_seen"] = now
+
+                lx, ly = st["last_foot_pos"]
+                step_dist = math.hypot(cx - lx, foot_y - ly)
+                if step_dist >= self.MIN_STEP_DIST_PX:
+                    st["path_length"] += step_dist
+                    st["last_foot_pos"] = (cx, foot_y)
+
+        # Sticky lock & timeout release for active invigilator
+        if self.active_invigilator_id is not None:
+            if self.active_invigilator_id in visible_ids:
+                self.invigilator_last_seen = now
+            elif (now - self.invigilator_last_seen) > self.INVIGILATOR_TIMEOUT_SEC:
+                self.active_invigilator_id = None
+
+        # Prune stale tracks unseen for > TRACK_STALE_TIMEOUT_SEC
+        stale_ids = [
+            tid for tid, st in self.track_roaming_state.items()
+            if tid != self.active_invigilator_id and (now - st["last_seen"]) > self.TRACK_STALE_TIMEOUT_SEC
+        ]
+        for tid in stale_ids:
+            del self.track_roaming_state[tid]
+            self.student_trackers.pop(tid, None)
+            self.student_reasons.pop(tid, None)
+            self.student_baseline_offset.pop(tid, None)
+            self.student_last_suspicious_time.pop(tid, None)
+            self.student_last_eval_time.pop(tid, None)
+            self.confirmed_malpractice_ids.discard(tid)
+
+        # Elect a single qualifying invigilator if none is currently locked
+        if self.active_invigilator_id is None:
+            best_id = None
+            best_score = -1.0
+            for tid in visible_ids:
+                st = self.track_roaming_state.get(tid)
+                if not st or st["seen_frames"] < self.INVIGILATOR_MIN_SEEN_FRAMES:
+                    continue
+                foot_span = math.hypot(st["max_cx"] - st["min_cx"], st["max_y2"] - st["min_y2"])
+                height_growth = st["max_h"] - st["min_h"]
+                standing_ratio = st["standing_frames"] / max(st["seen_frames"], 1)
+                if (
+                    (foot_span >= self.INVIGILATOR_MIN_SPAN_PX or height_growth >= self.INVIGILATOR_MIN_HEIGHT_GROWTH_PX)
+                    and st["path_length"] >= self.INVIGILATOR_MIN_PATH_PX
+                    and standing_ratio >= self.INVIGILATOR_MIN_STANDING_RATIO
+                ):
+                    score = max(foot_span, height_growth)
+                    if score > best_score:
+                        best_score = score
+                        best_id = tid
+
+            if best_id is not None:
+                self.active_invigilator_id = best_id
+                self.invigilator_last_seen = now
+
+        # Immediately clear any prior malpractice suspicion for the locked invigilator
+        if self.active_invigilator_id is not None:
+            self.student_trackers[self.active_invigilator_id] = 0.0
+            self.student_reasons.pop(self.active_invigilator_id, None)
+            self.confirmed_malpractice_ids.discard(self.active_invigilator_id)
+
+    def analyze_student(self, track_id: int, keypoints: np.ndarray, confidences: np.ndarray, box=None, camera_angle: str = "REAR", frame_width: int = 1280, now: float = None) -> dict:
+        if now is None:
+            now = time.time()
+
+        if track_id not in self.student_trackers:
+            self.student_trackers[track_id] = 0.0
+
+        # Single-Invigilator Exclusion (sticky lock)
+        if self.active_invigilator_id is not None and track_id == self.active_invigilator_id:
+            self.student_trackers[track_id] = 0.0
+            self.student_reasons.pop(track_id, None)
+            self.confirmed_malpractice_ids.discard(track_id)
+            return {
+                "track_id": track_id,
+                "suspicion_level": 0.0,
+                "is_malpractice": False,
+                "is_invigilator": True,
+                "reasons": []
+            }
+
+        # Hold confirmed Red state until explicitly cleared via /api/clear_warning
+        if track_id in self.confirmed_malpractice_ids:
+            return {
+                "track_id": track_id,
+                "suspicion_level": 1.0,
+                "is_malpractice": True,
+                "is_invigilator": False,
+                "reasons": self.student_reasons.get(track_id, ["Malpractice"])
+            }
 
         nose_conf = confidences[0]
         l_ear_conf, r_ear_conf = confidences[3], confidences[4]
         l_sh_conf, r_sh_conf = confidences[5], confidences[6]
-        l_wrist_conf, r_wrist_conf = confidences[9], confidences[10]
+
+        norm_x = ((box[0] + box[2]) / 2.0) / max(1, frame_width) if box is not None else 0.5
+        is_center_zone = (0.20 <= norm_x <= 0.80)
+        is_border_clipped = (box is not None) and (box[0] < 45 or box[2] > frame_width - 45)
 
         is_suspicious = False
         reasons = []
 
-        if camera_angle == "FRONT":
-            # ----------------------------------------------------
-            # FRONT-FACING HEURISTICS (Lap/Phone & Under-Desk Hands)
-            # ----------------------------------------------------
-            # 1. Looking Down (Lap/Phone Check):
-            # If the nose and shoulders are detected, calculate vertical distance between nose and shoulder line.
-            if (l_sh_conf > 0.3 or r_sh_conf > 0.3) and nose_conf > 0.3:
-                l_sh = keypoints[5]
-                r_sh = keypoints[6]
-                nose = keypoints[0]
-                
-                # Shoulder Y reference: use average if both visible, or the visible shoulder
-                if l_sh_conf > 0.3 and r_sh_conf > 0.3:
-                    shoulder_y = (l_sh[1] + r_sh[1]) / 2.0
-                    shoulder_width = np.linalg.norm(l_sh - r_sh) + 1e-6
-                elif l_sh_conf > 0.3:
-                    shoulder_y = l_sh[1]
-                    shoulder_width = 80.0
-                else:
-                    shoulder_y = r_sh[1]
-                    shoulder_width = 80.0
+        # Frame-border & keypoint-quality guard
+        if not is_border_clipped and l_sh_conf >= 0.50 and r_sh_conf >= 0.50:
+            l_sh = keypoints[5]
+            r_sh = keypoints[6]
+            shoulder_width = np.linalg.norm(l_sh - r_sh) + 1e-6
 
-                # In image coordinates, Y increases downward.
-                # When looking up/forward, nose Y is significantly above shoulders: shoulder_y - nose[1] > 30px.
-                # If nose drops abnormally low toward or below the shoulder line:
-                vertical_dist = shoulder_y - nose[1]
-                threshold = max(10.0, 0.15 * shoulder_width)
-                if vertical_dist < threshold:
-                    is_suspicious = True
-                    reasons.append("Suspicious Head Pitch (Looking Down)")
+            if shoulder_width >= 28.0:
+                shoulder_mid_x = (l_sh[0] + r_sh[0]) / 2.0
 
-            # 2. Hands Under Desk:
-            # If shoulders are visible but both wrists vanish (l_wrist_conf < 0.15 and r_wrist_conf < 0.15)
-            if (l_sh_conf > 0.3 or r_sh_conf > 0.3) and (l_wrist_conf < 0.15 and r_wrist_conf < 0.15):
-                is_suspicious = True
-                reasons.append("Hands Hidden Under Desk")
-
-            # 3. Lateral Head Turn (Facing Left/Right from Front view)
-            if nose_conf > 0.35:
-                nose_x = keypoints[0][0]
-                if (l_ear_conf < 0.2 and r_ear_conf > 0.45) or (r_ear_conf < 0.2 and l_ear_conf > 0.45):
-                    is_suspicious = True
-                    reasons.append("Lateral Head Turn")
-
-        else:
-            # ----------------------------------------------------
-            # REAR-FACING HEURISTICS (Lateral Arm Extension & 180 Turn)
-            # ----------------------------------------------------
-            if l_sh_conf > 0.4 and r_sh_conf > 0.4:
-                l_sh = keypoints[5]
-                r_sh = keypoints[6]
-                shoulder_width = np.linalg.norm(l_sh - r_sh) + 1e-6
-
-                # 180-Degree Turn (Facing Backwards)
-                if nose_conf < 0.2 and l_ear_conf < 0.2 and r_ear_conf < 0.2:
+                # 1. 180-Degree Backward Turn
+                if nose_conf < 0.15 and l_ear_conf < 0.2 and r_ear_conf < 0.2:
                     is_suspicious = True
                     reasons.append("Facing Backwards (180 Degree Turn)")
-                elif nose_conf > 0.4:
+                elif nose_conf > 0.45:
                     nose_x = keypoints[0][0]
-                    if (l_ear_conf < 0.25 and r_ear_conf > 0.45) or (r_ear_conf < 0.25 and l_ear_conf > 0.45):
-                        is_suspicious = True
-                        reasons.append("Lateral Head Turn")
-                    elif l_ear_conf > 0.35 and r_ear_conf > 0.35:
-                        d_left = abs(nose_x - keypoints[3][0])
-                        d_right = abs(nose_x - keypoints[4][0])
-                        yaw_asymmetry = abs(d_left - d_right) / shoulder_width
-                        if yaw_asymmetry > 0.65:
-                            is_suspicious = True
-                            reasons.append("Sustained Head Yaw")
+                    current_offset = float((nose_x - shoulder_mid_x) / shoulder_width)
 
+                    # Universal per-student baseline calibration (all seats)
+                    b_state = self.student_baseline_offset.get(track_id)
+                    if b_state is None:
+                        self.student_baseline_offset[track_id] = {"baseline": current_offset, "frames": 1}
+                    else:
+                        if b_state["frames"] < 15:
+                            n = b_state["frames"]
+                            b_state["baseline"] = (b_state["baseline"] * n + current_offset) / (n + 1)
+                            b_state["frames"] = n + 1
+                        else:
+                            if self.student_trackers[track_id] == 0.0:
+                                b_state["baseline"] = 0.985 * b_state["baseline"] + 0.015 * current_offset
+
+                            delta_offset = abs(current_offset - b_state["baseline"])
+                            delta_thresh = 0.26 if is_center_zone else 0.34
+                            if delta_offset > delta_thresh:
+                                is_suspicious = True
+                                reasons.append("Lateral Head Turn")
+
+                # 3. Sustained Cross-Desk Arm Reach
                 for wrist_idx, side in [(9, "Left"), (10, "Right")]:
-                    if confidences[wrist_idx] > 0.4:
+                    if confidences[wrist_idx] > 0.55:
                         wrist_x = keypoints[wrist_idx][0]
-                        if wrist_x < (min(l_sh[0], r_sh[0]) - 0.85 * shoulder_width) or \
-                           wrist_x > (max(l_sh[0], r_sh[0]) + 0.85 * shoulder_width):
+                        if wrist_x < (min(l_sh[0], r_sh[0]) - 1.35 * shoulder_width) or \
+                           wrist_x > (max(l_sh[0], r_sh[0]) + 1.35 * shoulder_width):
                             is_suspicious = True
                             reasons.append(f"{side} Arm Extension")
 
+        prev_eval = self.student_last_eval_time.get(track_id)
+        dt = max(0.0, min(0.5, now - prev_eval)) if prev_eval is not None else (1.0 / max(1, self.fps))
+        self.student_last_eval_time[track_id] = now
+
         if is_suspicious:
-            self.student_trackers[track_id] += 1
+            self.student_trackers[track_id] = min(self.trigger_sec, self.student_trackers[track_id] + dt)
+            self.student_last_suspicious_time[track_id] = now
             if reasons:
                 self.student_reasons[track_id] = reasons
         else:
-            self.student_trackers[track_id] = max(0, self.student_trackers[track_id] - 2)
-            if self.student_trackers[track_id] == 0:
-                self.student_reasons.pop(track_id, None)
+            last_sus = self.student_last_suspicious_time.get(track_id, 0.0)
+            if (now - last_sus) > self.FLICKER_GRACE_SEC:
+                self.student_trackers[track_id] = max(0.0, self.student_trackers[track_id] - (self.DECAY_RATE * dt))
+                if self.student_trackers[track_id] == 0.0:
+                    self.student_reasons.pop(track_id, None)
 
-        confirmed = self.student_trackers[track_id] >= self.trigger_threshold
+        confirmed = self.student_trackers[track_id] >= self.trigger_sec
+        if confirmed:
+            self.confirmed_malpractice_ids.add(track_id)
         current_reasons = reasons if reasons else self.student_reasons.get(track_id, [])
 
         return {
             "track_id": track_id,
-            "suspicion_level": min(1.0, self.student_trackers[track_id] / self.trigger_threshold),
+            "suspicion_level": min(1.0, self.student_trackers[track_id] / max(0.1, self.trigger_sec)),
             "is_malpractice": confirmed,
             "is_invigilator": False,
             "reasons": current_reasons
@@ -224,7 +460,7 @@ class CameraPipeline:
         fps_val = self.cap.get(cv2.CAP_PROP_FPS)
         if fps_val <= 0 or math.isnan(fps_val):
             fps_val = 25.0
-        self.exam_analyzer = ExamMalpracticeAnalyzer(fps=int(fps_val), trigger_sec=2.5)
+        self.exam_analyzer = ExamMalpracticeAnalyzer(fps=int(fps_val), trigger_sec=1.8)
         
         # State tracking
         self.suspect_registry = {}
@@ -233,7 +469,11 @@ class CameraPipeline:
         
         # Playback and Recording State
         self.status_queue = status_queue
-        self.paused = False
+        self.is_file = isinstance(self.url, str) and not (self.url.startswith("http") or self.url.startswith("rtsp") or self.url.isdigit())
+        self.paused = True if self.is_file else False
+        self.is_paused = self.paused
+        self.frame0_preview = None
+        self.last_display_frame = None
         self.speed_factor = 1.0
         self.frame_buffer = collections.deque(maxlen=900) # 30 seconds at ~30 FPS
         self.is_capturing = False
@@ -262,15 +502,25 @@ class CameraPipeline:
         self.track_loiter_flagged = {}   # track_id -> bool
         self.track_last_alert_time = {}  # track_id -> float timestamp
 
-        # Module 3: Smart Hall & Auditorium Energy Wastage Sentinel state
+        # Module 3: Smart Hall & Auditorium Energy Wastage Sentinel state (Alert-Only)
+        self.LIGHT_LOAD_WATTS = 80.0
+        self.FAN_LOAD_WATTS = 75.0
+        self.ELECTRICITY_RATE_INR_PER_KWH = 8.0
         self.prev_gray_frame = None
         self.empty_start_time = None
+        self.empty_duration = 0.0
+        self.last_energy_tick = None
         self.energy_status = "NORMAL"    # "NORMAL", "COUNTDOWN", "ENERGY_WASTAGE", "ALL_DEVICES_OFF"
         self.relay_cut_off = False
         self.lights_on = False
         self.fans_rotating = False
         self.current_illumination = 0.0
+        self.active_watts = 0.0
+        self.wasted_wh = 0.0
+        self.wasted_kwh = 0.0
         self.total_energy_saved_kwh = 0.0
+        self.appliance_status = "All OFF"
+        self.wastage_alert_logged = False
         self.active_actions = []
         self.flash_state = False
         self.last_flash_time = time.time()
@@ -440,26 +690,20 @@ class CameraPipeline:
                     event_type = "LOITERING"
                     detail = f"Loitering in Restricted Zone for {dwell:.1f}s"
 
-                # Temporal debounce: only trigger alert & photo snapshot once every 5 seconds per track ID
+                # Temporal debounce: only trigger alert & clip export once every 5 seconds per track ID
                 last_alert = self.track_last_alert_time.get(track_id, 0.0)
                 if now - last_alert >= 5.0:
                     self.track_last_alert_time[track_id] = now
-                    alert = event_manager.log_security_event(
-                        cam_id=self.cam_id,
-                        event_type=event_type,
-                        track_id=track_id,
-                        zone_id="Zone-1",
-                        zone_name=self.cam_name,
-                        detail=detail,
-                        frame=frame,
-                        bbox=(x1, y1, x2, y2),
-                        severity="HIGH" if event_type != "LOITERING" else "MEDIUM"
-                    )
-                    if self.alert_queue is not None:
-                        try:
-                            self.alert_queue.put(alert)
-                        except Exception as e:
-                            print(f"[SECURITY] Alert queue put error: {e}")
+                    self.internal_queue.put({
+                        "action": "export_security_clip",
+                        "event_type": event_type,
+                        "track_id": track_id,
+                        "zone_name": self.cam_name,
+                        "detail": detail,
+                        "frame": frame.copy(),
+                        "bbox": (x1, y1, x2, y2),
+                        "severity": "HIGH" if event_type != "LOITERING" else "MEDIUM"
+                    })
 
                 color = (0, 0, 255) # Red (0, 0, 255) for intruder bounding box
                 label = f"ID:{track_id} [INTRUDER]"
@@ -483,11 +727,11 @@ class CameraPipeline:
 
     def process_energy(self, frame):
         """
-        Module 3: Smart Hall & Auditorium Energy Wastage Sentinel.
+        Module 3: Smart Hall & Auditorium Energy Wastage Sentinel (Alert-Only).
         - Real-time Lux illumination monitoring
         - Upper 35% ceiling fan motion difference
         - 5-second Zero-Occupancy grace timer
-        - Automated simulated relay power isolation
+        - Continuous Wh / kWh energy wastage tracking without physical hardware relays
         """
         illumination = self._calculate_illumination(frame)
         self.lights_on = (illumination >= 65.0)
@@ -514,75 +758,105 @@ class CameraPipeline:
         detections = dict(self.cached_detections)
         occupancy = detections.get("occupancy", 0)
         now = time.time()
+        dt = max(0.0, min(1.0, now - self.last_energy_tick)) if self.last_energy_tick is not None else 0.0
+        self.last_energy_tick = now
+
+        if self.lights_on and self.fans_rotating:
+            appliance_status = "Lights & Fan ON"
+        elif self.lights_on:
+            appliance_status = "Lights ON"
+        elif self.fans_rotating:
+            appliance_status = "Ceiling Fan ON"
+        else:
+            appliance_status = "All OFF"
+        self.appliance_status = appliance_status
+
+        active_watts = (self.LIGHT_LOAD_WATTS if self.lights_on else 0.0) + (self.FAN_LOAD_WATTS if self.fans_rotating else 0.0)
+        self.active_watts = active_watts
 
         if occupancy > 0:
             self.empty_start_time = None
+            self.empty_duration = 0.0
             self.energy_status = "NORMAL"
             self.relay_cut_off = False
+            self.wastage_alert_logged = False
             self.active_actions = []
         else:
-            appliance_actions = []
-            active_watts = 0.0
-            if self.lights_on:
-                appliance_actions.append("Turn OFF Lights (Lights are ON)")
-                active_watts += 1200.0
-            if self.fans_rotating:
-                appliance_actions.append("Turn OFF Ceiling Fans (Fans are rotating)")
-                active_watts += 300.0
-
-            self.active_actions = appliance_actions
-
-            if appliance_actions and not self.relay_cut_off:
+            if active_watts > 0:
                 if self.empty_start_time is None:
                     self.empty_start_time = now
+                self.empty_duration = now - self.empty_start_time
+                self.active_actions = [f"Switch OFF {appliance_status}"]
 
-                empty_duration = now - self.empty_start_time
-                if empty_duration >= 5.0:
+                if self.empty_duration >= 5.0:
                     self.energy_status = "ENERGY_WASTAGE"
-                    self.relay_cut_off = True
-                    kwh_saved = (active_watts * (empty_duration / 3600.0)) / 1000.0
-                    self.total_energy_saved_kwh += kwh_saved
-                    action_str = " & ".join(appliance_actions)
-                    detail_msg = f"Zero occupancy in {self.cam_name}! Action: {action_str}"
+                    self.relay_cut_off = False
+                    self.wasted_wh += active_watts * (dt / 3600.0)
+                    self.wasted_kwh = self.wasted_wh / 1000.0
+                    self.total_energy_saved_kwh = self.wasted_kwh
 
-                    alert = event_manager.log_energy_event(
-                        cam_id=self.cam_id,
-                        room_name=self.cam_name,
-                        status="ENERGY_WASTAGE_RELAY_CUTOFF",
-                        occupancy=0,
-                        illumination=round(illumination, 1),
-                        empty_duration=round(empty_duration, 1),
-                        kwh_saved=round(kwh_saved, 4),
-                        relay_triggered=True,
-                        detail=detail_msg,
-                        frame=frame
-                    )
-                    if self.alert_queue:
-                        self.alert_queue.put(alert)
+                    if not self.wastage_alert_logged:
+                        self.wastage_alert_logged = True
+                        detail_msg = f"No occupants detected for {self.empty_duration:.1f}s - {appliance_status} left ON ({int(active_watts)}W wasted)"
+                        self.internal_queue.put({
+                            "action": "export_energy_clip",
+                            "room_name": self.cam_name,
+                            "illumination": round(illumination, 1),
+                            "empty_duration": round(self.empty_duration, 1),
+                            "kwh_saved": round(self.wasted_kwh, 6),
+                            "detail": detail_msg,
+                            "frame": frame.copy()
+                        })
                 else:
                     self.energy_status = "COUNTDOWN"
-            elif not appliance_actions:
+            else:
                 self.energy_status = "ALL_DEVICES_OFF"
                 self.empty_start_time = None
+                self.empty_duration = 0.0
+                self.wastage_alert_logged = False
+                self.active_actions = []
 
         countdown_rem = 0.0
-        if self.empty_start_time is not None and not self.relay_cut_off:
-            countdown_rem = max(0.0, round(5.0 - (now - self.empty_start_time), 1))
+        if self.empty_start_time is not None and self.energy_status == "COUNTDOWN":
+            countdown_rem = max(0.0, round(5.0 - self.empty_duration, 1))
 
         detections["occupancy"] = occupancy
         detections["countdown"] = countdown_rem
+        detections["empty_duration"] = round(self.empty_duration, 1)
         detections["lux_level"] = self.current_illumination
         detections["fans_active"] = self.fans_rotating
         detections["lights_on"] = self.lights_on
-        detections["relay_cut_off"] = self.relay_cut_off
+        detections["relay_cut_off"] = False
         detections["energy_status"] = self.energy_status
-        detections["kwh_saved"] = self.total_energy_saved_kwh
+        detections["active_watts"] = active_watts if self.energy_status == "ENERGY_WASTAGE" else 0.0
+        detections["wasted_wh"] = round(self.wasted_wh, 2)
+        detections["wasted_kwh"] = round(self.wasted_kwh, 4)
+        detections["kwh_saved"] = round(self.wasted_kwh, 4)
+        detections["appliance_status"] = appliance_status
         detections["active_actions"] = self.active_actions
         return detections
 
+    @staticmethod
+    def _format_short_reasons(reasons_list, fallback="MALPRACTICE"):
+        short_map = {
+            "Lateral Head Turn": "HEAD TURN",
+            "Facing Backwards (180 Degree Turn)": "180 TURN",
+            "Sustained Head Yaw": "HEAD YAW",
+            "Left Arm Extension": "ARM REACH",
+            "Right Arm Extension": "ARM REACH",
+        }
+        tags = []
+        for r in (reasons_list or []):
+            t = short_map.get(r, r.upper()[:14])
+            if t not in tags:
+                tags.append(t)
+            if len(tags) >= 2:
+                break
+        return " / ".join(tags) if tags else fallback
+
     def process_exam(self, frame):
         results = self.model.track(frame, persist=True, tracker="bytetrack.yaml", verbose=False, classes=[0], conf=0.15, imgsz=736)[0]
-        detections = {"boxes": [], "occupancy": len(results.boxes)}
+        detections = {"boxes": [], "occupancy": len(results.boxes), "active_alerts": [], "invigilator_badge": None}
         new_incidents = []
         
         # Determine camera angle based on pipeline mode
@@ -593,24 +867,33 @@ class CameraPipeline:
             track_ids = results.boxes.id.cpu().numpy().astype(int)
             keypoints_xy = results.keypoints.xy.cpu().numpy()
             confidences = results.keypoints.conf.cpu().numpy() if results.keypoints.conf is not None else results.keypoints.data.cpu().numpy()[:, :, 2]
+
+            # Update Perspective-Aware Single-Invigilator Roaming Tracker once per frame
+            self.exam_analyzer.update_invigilator_tracker(list(zip(track_ids, boxes, confidences)))
             
             for box, track_id, kpt, conf in zip(boxes, track_ids, keypoints_xy, confidences):
                 x1, y1, x2, y2 = map(int, box)
                 
-                # Analyze student pose using ExamMalpracticeAnalyzer with camera angle heuristic
+                # Analyze student pose using ExamMalpracticeAnalyzer with camera angle & frame width
                 analysis = self.exam_analyzer.analyze_student(
-                    track_id, kpt, conf, box=(x1, y1, x2, y2), camera_angle=camera_angle
+                    track_id, kpt, conf, box=(x1, y1, x2, y2), camera_angle=camera_angle, frame_width=frame.shape[1]
                 )
                 
                 if analysis.get("is_invigilator"):
-                    # Invigilator: Ignore for malpractice, completely skip drawing
+                    # Invigilator: Ignore for malpractice, clear any prior flag, and optionally show minimal cyan badge
                     if track_id in self.suspect_registry:
                         del self.suspect_registry[track_id]
+                    if self.exam_analyzer.SHOW_INVIGILATOR_BADGE:
+                        detections["invigilator_badge"] = {
+                            "coords": (x1, y1, x2, y2),
+                            "text": "INVIGILATOR"
+                        }
                 elif analysis["is_malpractice"] or track_id in self.suspect_registry:
                     color = (0, 0, 255) # Red (0, 0, 255): Confirmed Malpractice
                     reasons_list = analysis.get("reasons", [])
                     reasons_str = ", ".join(reasons_list) if reasons_list else self.suspect_registry.get(track_id, "Malpractice")
-                    label = f"ID: {track_id} | {reasons_str}"
+                    short_tag = self._format_short_reasons(reasons_list, fallback="MALPRACTICE")
+                    label = f"ID:{track_id} | {short_tag}"
                     
                     if track_id not in self.suspect_registry:
                         self.suspect_registry[track_id] = reasons_str
@@ -618,39 +901,52 @@ class CameraPipeline:
                             "track_id": track_id,
                             "description": f"Student {track_id}: {reasons_str}"
                         })
+                    detections["active_alerts"].append(f"ID:{track_id} MALPRACTICE")
                     detections["boxes"].append({
                         "coords": (x1, y1, x2, y2),
                         "color": color,
                         "text": label
                     })
-                elif analysis["suspicion_level"] > 0:
+                elif analysis["suspicion_level"] >= 0.35:
                     color = (0, 255, 255) # Yellow (0, 255, 255): Suspicion Building
                     suspicion_pct = int(analysis["suspicion_level"] * 100)
                     reasons_list = analysis.get("reasons", [])
-                    reasons_str = ", ".join(reasons_list) if reasons_list else ""
-                    if reasons_str:
-                        label = f"ID: {track_id} ({suspicion_pct}%) | {reasons_str}"
-                    else:
-                        label = f"ID: {track_id} ({suspicion_pct}%)"
+                    short_tag = self._format_short_reasons(reasons_list, fallback="SUSPICION")
+                    label = f"ID:{track_id} ({suspicion_pct}%) | {short_tag}"
+                    detections["active_alerts"].append(f"ID:{track_id} SUSPICION")
                     detections["boxes"].append({
                         "coords": (x1, y1, x2, y2),
                         "color": color,
                         "text": label
                     })
                 else:
-                    # Normal: completely skip drawing green bounding boxes
+                    # Normal/innocent student: do not draw bounding box, skeleton, or label
                     pass
                 
-        # Draw visual telemetry ONLY for Red (Malpractice) or Yellow (Suspicion Building)
+        # Draw visual telemetry ONLY for Red (CONFIRMED) or Yellow (SUSPICION)
         for b in detections["boxes"]:
             bx1, by1, bx2, by2 = b["coords"]
             bcolor = b["color"]
             btext = b["text"]
             cv2.rectangle(frame, (bx1, by1), (bx2, by2), bcolor, 2)
-            cv2.putText(frame, btext, (bx1, max(20, by1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, bcolor, 2)
-            # 17 skeleton keypoints rendering removed to save CPU cycles and clean up video
-                    
-        cv2.putText(frame, f"OCCUPANCY: {detections.get('occupancy', 0)}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+            (tw, th), _ = cv2.getTextSize(btext, cv2.FONT_HERSHEY_SIMPLEX, 0.43, 1)
+            ty1 = max(0, by1 - th - 6)
+            cv2.rectangle(frame, (bx1, ty1), (bx1 + tw + 8, max(by1, ty1 + th + 6)), bcolor, -1)
+            text_color = (255, 255, 255) if bcolor == (0, 0, 255) else (10, 14, 22)
+            cv2.putText(frame, btext, (bx1 + 4, max(12, by1 - 3)), cv2.FONT_HERSHEY_SIMPLEX, 0.43, text_color, 1, cv2.LINE_AA)
+            # 17 skeleton keypoints rendering omitted to keep exam feed clutter-free
+
+        # Draw minimal low-profile cyan pill above active invigilator (no bounding box)
+        inv_badge = detections.get("invigilator_badge")
+        if inv_badge:
+            ix1, iy1, ix2, _ = inv_badge["coords"]
+            itext = inv_badge["text"]
+            (tw, th), _ = cv2.getTextSize(itext, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
+            cx = max(5, (ix1 + ix2) // 2 - (tw + 8) // 2)
+            cy2 = max(th + 6, iy1 - 4)
+            cy1 = max(0, cy2 - th - 6)
+            cv2.rectangle(frame, (cx, cy1), (cx + tw + 8, cy2), (255, 220, 0), -1)
+            cv2.putText(frame, itext, (cx + 4, cy2 - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (10, 14, 22), 1, cv2.LINE_AA)
         
         # Append annotated frame (with burned visual telemetry) to rolling ring buffer for evidence clips
         self.frame_buffer.append(frame.copy())
@@ -724,7 +1020,18 @@ class CameraPipeline:
         fps = self.cap.get(cv2.CAP_PROP_FPS)
         if fps <= 0 or math.isnan(fps): fps = 30.0
         frame_time = 1.0 / fps
-        is_file = isinstance(self.url, str) and not (self.url.startswith("http") or self.url.startswith("rtsp") or self.url.isdigit())
+        is_file = self.is_file
+
+        # For local video files, start paused on Frame 0 and push a crisp static preview
+        if is_file and self.paused and self.cap.isOpened():
+            ret0, frame0 = self.cap.read()
+            if ret0:
+                frame0 = cv2.resize(frame0, (1280, 720))
+                self.frame0_preview = frame0.copy()
+                self.last_display_frame = self.frame0_preview
+                if not frame_queue.full():
+                    frame_queue.put(self.frame0_preview)
+                self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
         
         # Start AI inference thread
         t = threading.Thread(target=self.inference_loop)
@@ -746,16 +1053,33 @@ class CameraPipeline:
                             self.head_turn_buffers[tid] = 0
                         if hasattr(self, 'exam_analyzer'):
                             if tid in self.exam_analyzer.student_trackers:
-                                self.exam_analyzer.student_trackers[tid] = 0
+                                self.exam_analyzer.student_trackers[tid] = 0.0
                             if hasattr(self.exam_analyzer, 'student_reasons') and tid in self.exam_analyzer.student_reasons:
                                 del self.exam_analyzer.student_reasons[tid]
+                            if hasattr(self.exam_analyzer, 'confirmed_malpractice_ids'):
+                                self.exam_analyzer.confirmed_malpractice_ids.discard(tid)
                     elif action == "pause":
                         self.paused = True
+                        self.is_paused = True
+                        if self.is_capturing:
+                            self.stop_and_finalize_capture(current_frame=self.last_display_frame)
                     elif action == "play":
                         self.paused = False
+                        self.is_paused = False
                     elif action == "seek":
                         if isinstance(self.url, str) and not self.url.isdigit():
                             self.cap.set(cv2.CAP_PROP_POS_FRAMES, cmd.get("value"))
+                            if self.paused:
+                                ret_s, frame_s = self.cap.read()
+                                if ret_s:
+                                    frame_s = cv2.resize(frame_s, (1280, 720))
+                                    self.last_display_frame = frame_s
+                                    if frame_queue.full():
+                                        try:
+                                            frame_queue.get_nowait()
+                                        except:
+                                            pass
+                                    frame_queue.put(frame_s)
                     elif action == "speed":
                         self.speed_factor = cmd.get("value")
                     elif action == "capture":
@@ -804,39 +1128,68 @@ class CameraPipeline:
             if hasattr(self, 'internal_queue') and not self.internal_queue.empty():
                 try:
                     cmd = self.internal_queue.get_nowait()
-                    if cmd["action"] in ("auto_capture_30s", "auto_capture_15s"):
-                        # Pull full 30 seconds from buffer (up to 900 frames at ~30 FPS)
+                    act = cmd.get("action")
+                    if act in ("auto_capture_30s", "auto_capture_15s", "export_security_clip", "export_energy_clip"):
+                        # Snapshot whatever is currently in frame_buffer (no 30s minimum; up to 900 frames)
                         clip_frames = list(self.frame_buffer)[-900:]
-                        
-                        def write_incident(frames, frame_img, track_id, desc):
-                            ts = int(time.time())
-                            vid_filename_mp4 = f"storage/clips/auto_{self.cam_id}_{track_id}_{ts}.mp4"
-                            vid_filename_webm = f"storage/clips/auto_{self.cam_id}_{track_id}_{ts}.webm"
-                            os.makedirs("storage/clips", exist_ok=True)
-                            
-                            w_fps = self.cap.get(cv2.CAP_PROP_FPS)
-                            if w_fps <= 0 or math.isnan(w_fps): w_fps = 30.0
-                            
-                            # CRITICAL CODEC FIX: Try avc1 first with .mp4 for HTML5 web browser playback, fallback to vp09 with .webm
-                            fourcc = cv2.VideoWriter_fourcc(*'avc1')
-                            writer = cv2.VideoWriter(vid_filename_mp4, fourcc, w_fps, (1280, 720))
-                            vid_filename = vid_filename_mp4
-                            
-                            if not writer.isOpened():
-                                fourcc = cv2.VideoWriter_fourcc(*'vp09')
-                                writer = cv2.VideoWriter(vid_filename_webm, fourcc, w_fps, (1280, 720))
-                                vid_filename = vid_filename_webm
-                                
-                            for f in frames:
-                                writer.write(f)
-                            writer.release()
-                            
-                            # Ensure file paths saved to the database use forward slashes (/)
-                            db_vid_path = vid_filename.replace('\\', '/')
-                            alert = event_manager.log_event(self.cam_id, "MALPRACTICE", desc, frame=frame_img, video_path=db_vid_path)
-                            self.alert_queue.put(alert)
-                            
-                        t2 = threading.Thread(target=write_incident, args=(clip_frames, cmd["frame"], cmd["track_id"], cmd["description"]))
+                        if not clip_frames and cmd.get("frame") is not None:
+                            clip_frames = [cmd["frame"]]
+
+                        w_fps = self.cap.get(cv2.CAP_PROP_FPS)
+                        if w_fps <= 0 or math.isnan(w_fps):
+                            w_fps = 25.0
+
+                        def write_event_clip(frames, command_data, target_fps):
+                            ts = int(time.time() * 1000)
+                            c_act = command_data.get("action")
+                            tid = command_data.get("track_id", "room")
+                            base_no_ext = f"storage/clips/auto_{self.cam_id}_{tid}_{ts}"
+                            db_vid_path = write_browser_playable_clip(frames, base_no_ext, fps=target_fps)
+
+                            alert = None
+                            if c_act in ("auto_capture_30s", "auto_capture_15s"):
+                                alert = event_manager.log_event(
+                                    self.cam_id,
+                                    "MALPRACTICE",
+                                    command_data["description"],
+                                    frame=command_data["frame"],
+                                    video_path=db_vid_path
+                                )
+                            elif c_act == "export_security_clip":
+                                alert = event_manager.log_security_event(
+                                    cam_id=self.cam_id,
+                                    event_type=command_data["event_type"],
+                                    track_id=command_data["track_id"],
+                                    zone_id="Zone-1",
+                                    zone_name=command_data["zone_name"],
+                                    detail=command_data["detail"],
+                                    frame=command_data["frame"],
+                                    bbox=command_data["bbox"],
+                                    severity=command_data["severity"],
+                                    video_path=db_vid_path
+                                )
+                            elif c_act == "export_energy_clip":
+                                alert = event_manager.log_energy_event(
+                                    cam_id=self.cam_id,
+                                    room_name=command_data["room_name"],
+                                    status="ENERGY_WASTAGE_ALERT",
+                                    occupancy=0,
+                                    illumination=command_data["illumination"],
+                                    empty_duration=command_data["empty_duration"],
+                                    kwh_saved=command_data["kwh_saved"],
+                                    relay_triggered=False,
+                                    detail=command_data["detail"],
+                                    frame=command_data["frame"],
+                                    video_path=db_vid_path
+                                )
+
+                            if alert and self.alert_queue is not None:
+                                try:
+                                    self.alert_queue.put(alert)
+                                except Exception as qe:
+                                    print("[CampusSentinel] Alert queue put error:", qe)
+
+                        t2 = threading.Thread(target=write_event_clip, args=(clip_frames, cmd, w_fps))
                         t2.daemon = True
                         t2.start()
                 except Exception as e:
@@ -864,20 +1217,30 @@ class CameraPipeline:
                             # Extended Telemetry for Phase 3/4
                             "occupancy": self.latest_detections.get("occupancy", 0),
                             "countdown": self.latest_detections.get("countdown", 0.0),
+                            "empty_duration": self.latest_detections.get("empty_duration", 0.0),
                             "intrusion_count": self.latest_detections.get("intrusion_count", 0),
                             "any_intrusion": self.latest_detections.get("any_intrusion", False),
                             "lux_level": self.latest_detections.get("lux_level", 0.0),
                             "fans_active": self.latest_detections.get("fans_active", False),
                             "lights_on": self.latest_detections.get("lights_on", False),
                             "relay_cut_off": self.latest_detections.get("relay_cut_off", False),
+                            "active_watts": self.latest_detections.get("active_watts", 0.0),
+                            "wasted_wh": self.latest_detections.get("wasted_wh", 0.0),
+                            "wasted_kwh": self.latest_detections.get("wasted_kwh", 0.0),
                             "kwh_saved": self.latest_detections.get("kwh_saved", 0.0),
+                            "appliance_status": self.latest_detections.get("appliance_status", "All OFF"),
                             "energy_status": self.latest_detections.get("energy_status", "NORMAL"),
                             "active_alerts": self.latest_detections.get("active_alerts", [])
                         })
                     except: pass
             
             if self.paused:
-                time.sleep(0.1)
+                if self.last_display_frame is not None and frame_queue.empty():
+                    try:
+                        frame_queue.put_nowait(self.last_display_frame)
+                    except:
+                        pass
+                time.sleep(0.05)
                 continue
 
             if self.speed_factor > 1.0:
@@ -887,7 +1250,9 @@ class CameraPipeline:
 
             ret, frame = self.cap.read()
             if not ret:
-                # Loop video for testing purposes if it ends
+                # Flush any active manual recording on EOF before looping back
+                if self.is_capturing:
+                    self.stop_and_finalize_capture(current_frame=self.last_display_frame)
                 self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                 continue
                 
@@ -934,9 +1299,9 @@ class CameraPipeline:
 
             # 3. Draw Telemetry HUD & Status Card (ENERGY mode)
             if self.mode == "ENERGY":
-                hud_w, hud_h = 360, 130
+                hud_w, hud_h = 370, 132
                 h, w = frame.shape[:2]
-                x1, y1 = w - hud_w - 15, 15
+                x1, y1 = w - hud_w - 15, 55
                 x2, y2 = w - 15, y1 + hud_h
                 hud_bg = frame.copy()
                 cv2.rectangle(hud_bg, (x1, y1), (x2, y2), (20, 20, 20), -1)
@@ -945,34 +1310,37 @@ class CameraPipeline:
 
                 occ_count = dets.get("occupancy", 0)
                 occ_str = "OCCUPIED" if occ_count > 0 else "EMPTY"
-                occ_color = (0, 255, 0) if occ_count > 0 else (0, 70, 255)
+                occ_color = (0, 255, 0) if occ_count > 0 else (0, 140, 255)
                 cv2.putText(frame, f"Occupancy: {occ_count} [{occ_str}]", (x1 + 10, y1 + 22),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.48, occ_color, 2)
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.48, occ_color, 2, cv2.LINE_AA)
 
                 lights_on = dets.get("lights_on", False)
                 illum = dets.get("lux_level", 0.0)
                 light_str = f"Lights: ON ({illum:.0f} Lux)" if lights_on else "Lights: OFF"
                 light_col = (0, 215, 255) if lights_on else (180, 180, 180)
                 cv2.putText(frame, light_str, (x1 + 10, y1 + 45),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.44, light_col, 1)
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.44, light_col, 1, cv2.LINE_AA)
 
                 fans_active = dets.get("fans_active", False)
-                fan_str = "Ceiling Fans: ROTATING" if fans_active else "Ceiling Fans: STOPPED"
+                fan_str = "Ceiling Fan: ROTATING" if fans_active else "Ceiling Fan: OFF"
                 fan_col = (0, 165, 255) if fans_active else (180, 180, 180)
                 cv2.putText(frame, fan_str, (x1 + 10, y1 + 68),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.44, fan_col, 1)
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.44, fan_col, 1, cv2.LINE_AA)
 
-                relay_cut = dets.get("relay_cut_off", False)
-                relay_txt = "RELAY: CUT-OFF (POWER SAVED)" if relay_cut else "RELAY: CLOSED (ACTIVE)"
-                relay_col = (0, 69, 255) if relay_cut else (100, 255, 100)
-                cv2.putText(frame, relay_txt, (x1 + 10, y1 + 90),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.42, relay_col, 1)
+                en_status = dets.get("energy_status", "NORMAL")
+                active_watts = dets.get("active_watts", 0.0)
+                load_txt = f"Active Load: {int(active_watts)} W" if (en_status == "ENERGY_WASTAGE" and active_watts > 0) else "Active Load: Normal"
+                load_col = (0, 100, 255) if (en_status == "ENERGY_WASTAGE" and active_watts > 0) else (100, 255, 100)
+                cv2.putText(frame, load_txt, (x1 + 10, y1 + 90),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.43, load_col, 1, cv2.LINE_AA)
 
-                saved_kwh = dets.get("kwh_saved", 0.0)
-                cv2.putText(frame, f"Total Saved: {saved_kwh:.4f} kWh", (x1 + 10, y1 + 112),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1)
+                wasted_wh = dets.get("wasted_wh", 0.0)
+                wasted_kwh = dets.get("wasted_kwh", dets.get("kwh_saved", 0.0))
+                cv2.putText(frame, f"Energy Wasted: {wasted_wh:.2f} Wh ({wasted_kwh:.4f} kWh)", (x1 + 10, y1 + 114),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA)
 
-                if occ_count == 0:
+                empty_dur = dets.get("empty_duration", 0.0)
+                if occ_count == 0 and en_status == "ENERGY_WASTAGE" and empty_dur >= 5.0:
                     banner_h = 65
                     by1 = h - banner_h - 20
                     by2 = h - 20
@@ -980,23 +1348,18 @@ class CameraPipeline:
                     bx2 = w - 15
 
                     alert_banner = frame.copy()
-                    en_status = dets.get("energy_status", "NORMAL")
-                    banner_bg = (0, 0, 160) if en_status == "ENERGY_WASTAGE" else (20, 60, 120)
-                    cv2.rectangle(alert_banner, (bx1, by1), (bx2, by2), banner_bg, -1)
+                    cv2.rectangle(alert_banner, (bx1, by1), (bx2, by2), (0, 0, 160), -1)
                     cv2.addWeighted(alert_banner, 0.85, frame, 0.15, 0, frame)
-                    border_c = (0, 0, 255) if en_status == "ENERGY_WASTAGE" else (0, 255, 255)
-                    cv2.rectangle(frame, (bx1, by1), (bx2, by2), border_c, 2)
+                    cv2.rectangle(frame, (bx1, by1), (bx2, by2), (0, 69, 255), 2)
 
-                    hdr_txt = "SMART SENTINEL: CLASSROOM EMPTY - AUTOMATED RELAY CUT-OFF!" if en_status == "ENERGY_WASTAGE" else "SMART SENTINEL: NO ONE IN CLASSROOM (COUNTDOWN ACTIVE)"
+                    app_status = dets.get("appliance_status", "Lights & Fan ON")
+                    hdr_txt = f"ENERGY WASTAGE ALERT: NO OCCUPANTS - {app_status.upper()} LEFT ON!"
                     cv2.putText(frame, hdr_txt, (bx1 + 12, by1 + 22),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 255, 255), 2)
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 255), 2, cv2.LINE_AA)
 
-                    actions = dets.get("active_actions", [])
-                    action_detail = " | ".join(actions) if actions else "All Appliances Already OFF"
-                    if relay_cut:
-                        action_detail += " => [AUTOMATED CUT-OFF EXECUTED]"
-                    cv2.putText(frame, f"Action: {action_detail}", (bx1 + 12, by1 + 48),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1)
+                    sub_txt = f"Action Required: Switch OFF {app_status} | Active Waste: {int(active_watts)}W | Wasted: {wasted_wh:.2f} Wh"
+                    cv2.putText(frame, sub_txt, (bx1 + 12, by1 + 48),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA)
                 
             # 4. Draw Person Bounding Boxes
             for b in dets.get("boxes", []):
@@ -1004,9 +1367,24 @@ class CameraPipeline:
                 color = b["color"]
                 text = b["text"]
                 cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-                cv2.putText(frame, text, (x1, max(20, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
-                
-            cv2.putText(frame, f"OCCUPANCY: {dets.get('occupancy', 0)}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+                (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.43, 1)
+                ty1 = max(0, y1 - th - 6)
+                cv2.rectangle(frame, (x1, ty1), (x1 + tw + 8, max(y1, ty1 + th + 6)), color, -1)
+                text_color = (10, 14, 22) if color in ((0, 255, 255), (0, 255, 0)) else (255, 255, 255)
+                cv2.putText(frame, text, (x1 + 4, max(12, y1 - 3)), cv2.FONT_HERSHEY_SIMPLEX, 0.43, text_color, 1, cv2.LINE_AA)
+
+            inv_badge = dets.get("invigilator_badge")
+            if inv_badge:
+                ix1, iy1, ix2, _ = inv_badge["coords"]
+                itext = inv_badge["text"]
+                (tw, th), _ = cv2.getTextSize(itext, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
+                cx = max(5, (ix1 + ix2) // 2 - (tw + 8) // 2)
+                cy2 = max(th + 6, iy1 - 4)
+                cy1 = max(0, cy2 - th - 6)
+                cv2.rectangle(frame, (cx, cy1), (cx + tw + 8, cy2), (255, 220, 0), -1)
+                cv2.putText(frame, itext, (cx + 4, cy2 - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (10, 14, 22), 1, cv2.LINE_AA)
+
+            self.last_display_frame = frame.copy()
 
             if self.mode not in ("EXAM", "EXAM_FRONT", "EXAM_REAR"):
                 # For non-exam modes, append annotated frame here

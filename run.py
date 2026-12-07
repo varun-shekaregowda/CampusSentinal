@@ -1,6 +1,6 @@
 import multiprocessing as mp
 import uvicorn
-from fastapi import FastAPI, WebSocket, Request, HTTPException, UploadFile, File
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException, UploadFile, File
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -121,6 +121,11 @@ async def broadcast_alerts():
             alert["fans_active"] = cached_stat.get("fans_active", False)
             alert["lights_on"] = cached_stat.get("lights_on", False)
             alert["relay_cut_off"] = cached_stat.get("relay_cut_off", False)
+            alert["active_watts"] = cached_stat.get("active_watts", 0.0)
+            alert["wasted_wh"] = cached_stat.get("wasted_wh", 0.0)
+            alert["wasted_kwh"] = cached_stat.get("wasted_kwh", 0.0)
+            alert["empty_duration"] = cached_stat.get("empty_duration", 0.0)
+            alert["appliance_status"] = cached_stat.get("appliance_status", "All OFF")
             alert["kwh_saved"] = cached_stat.get("kwh_saved", 0.0)
             alert["energy_status"] = cached_stat.get("energy_status", "NORMAL")
             alert["active_alerts"] = cached_stat.get("active_alerts", [])
@@ -158,6 +163,11 @@ async def broadcast_alerts():
                             "fans_active": cached.get("fans_active", False),
                             "lights_on": cached.get("lights_on", False),
                             "relay_cut_off": cached.get("relay_cut_off", False),
+                            "active_watts": cached.get("active_watts", 0.0),
+                            "wasted_wh": cached.get("wasted_wh", 0.0),
+                            "wasted_kwh": cached.get("wasted_kwh", 0.0),
+                            "empty_duration": cached.get("empty_duration", 0.0),
+                            "appliance_status": cached.get("appliance_status", "All OFF"),
                             "kwh_saved": cached.get("kwh_saved", 0.0),
                             "energy_status": cached.get("energy_status", "NORMAL"),
                             "active_alerts": cached.get("active_alerts", []),
@@ -202,6 +212,7 @@ async def api_get_events():
         d = dict(ix)
         d["screenshot"] = d.get("screenshot_path", "")
         d["video"] = d.get("video_path", "")
+        d["clip_path"] = d.get("video_path", "")
         events.append(d)
     return events
 
@@ -294,6 +305,11 @@ async def api_camera_status(cam_id: str):
         "fans_active": False,
         "lights_on": False,
         "relay_cut_off": False,
+        "active_watts": 0.0,
+        "wasted_wh": 0.0,
+        "wasted_kwh": 0.0,
+        "empty_duration": 0.0,
+        "appliance_status": "All OFF",
         "kwh_saved": 0.0,
         "energy_status": "NORMAL",
         "active_alerts": []
@@ -337,18 +353,19 @@ async def api_get_security_events(limit: int = 30):
 async def api_list_clips():
     clips_dir = os.path.join("storage", "clips")
     os.makedirs(clips_dir, exist_ok=True)
-    files = [f for f in os.listdir(clips_dir) if f.endswith(".mp4") or f.endswith(".webm")]
+    files = [f for f in os.listdir(clips_dir) if (f.endswith(".mp4") or f.endswith(".webm")) and ".tmp." not in f]
     # sort by creation time descending
     files.sort(key=lambda x: os.path.getmtime(os.path.join(clips_dir, x)), reverse=True)
     return [{"filename": f, "url": f"/clips/{f}"} for f in files]
 
 from fastapi.responses import FileResponse
-@app.get("/clips/{filename}")
+@app.get("/clips/{filename:path}")
 async def get_clip(filename: str):
-    file_path = os.path.join("storage", "clips", filename)
-    if not os.path.exists(file_path):
+    safe_name = os.path.basename(filename.replace("\\", "/"))
+    file_path = os.path.join("storage", "clips", safe_name)
+    if not safe_name or not os.path.exists(file_path):
         raise HTTPException(status_code=404)
-    media_type = "video/webm" if filename.endswith(".webm") else "video/mp4"
+    media_type = "video/webm" if safe_name.endswith(".webm") else "video/mp4"
     return FileResponse(file_path, media_type=media_type)
 
 # --- Video Streaming ---
@@ -381,9 +398,14 @@ async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
     active_connections.append(websocket)
     try:
+        await websocket.send_text(json.dumps({"type": "status", "status": "connected"}))
         while True:
             await websocket.receive_text()
-    except:
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
         if websocket in active_connections:
             active_connections.remove(websocket)
 

@@ -1,12 +1,5 @@
 [
     {
-        "id": "dd68ab57",
-        "name": "Exam Hall Front",
-        "url": "storage/model school-Channel 50.MP4",
-        "mode": "EXAM_REAR",
-        "roi": []
-    },
-    {
         "id": "fa77b7ae",
         "name": "Exam Hall Rear",
         "url": "storage/model school-Channel 51.MP4",
@@ -15,16 +8,23 @@
     },
     {
         "id": "0d7d3954",
-        "name": "terrace",
+        "name": "Terrace",
         "url": "storage\\WhatsApp Video 2026-10-26 at 9.54.09 PM.mp4",
         "mode": "SECURITY",
         "roi": []
     },
     {
-        "id": "d19f1b97",
-        "name": "smart classroom",
-        "url": "storage\\WhatsApp Video 2026-10-26 at 9.54.10 PM.mp4",
+        "id": "f4a5b6d8",
+        "name": "Room",
+        "url": "storage\\fan and light real.mp4",
         "mode": "ENERGY",
+        "roi": []
+    },
+    {
+        "id": "41c864ce",
+        "name": "Exan Hall Front",
+        "url": "storage\\gemini_generated_video_f62373fb.mp4",
+        "mode": "EXAM_FRONT",
         "roi": []
     }
 ]

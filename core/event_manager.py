@@ -120,7 +120,8 @@ class EventManager:
             "event_type": event_type,
             "description": description,
             "screenshot": screenshot_path,
-            "video": video_path
+            "video": video_path,
+            "clip_path": video_path
         }
 
     def log_security_event(self, cam_id: str, event_type: str, track_id: int, zone_id: str = "Zone-1",
@@ -184,8 +185,8 @@ class EventManager:
 
     def log_energy_event(self, cam_id: str, room_name: str, status: str, occupancy: int,
                          illumination: float, empty_duration: float, kwh_saved: float,
-                         relay_triggered: bool, detail: str = "", frame=None):
-        """Logs energy wastage and automated relay cut-off events."""
+                         relay_triggered: bool, detail: str = "", frame=None, video_path: str = ""):
+        """Logs energy wastage events with optional evidence clip path."""
         timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         conn = self._get_connection()
         c = conn.cursor()
@@ -195,7 +196,7 @@ class EventManager:
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (timestamp, cam_id, room_name, status, occupancy, illumination, empty_duration, kwh_saved, 1 if relay_triggered else 0, detail))
 
-        if relay_triggered and kwh_saved > 0:
+        if (relay_triggered or status == "ENERGY_WASTAGE_ALERT") and kwh_saved >= 0:
             c.execute('''
                 UPDATE energy_summary
                 SET total_cutoffs = total_cutoffs + 1,
@@ -208,12 +209,13 @@ class EventManager:
         conn.commit()
         conn.close()
 
-        # Route major energy wastage cut-offs to main events table for live UI alerting
+        # Route major energy wastage alerts to main events table for live UI alerting
         return self.log_event(
             cam_id=cam_id,
-            event_type="ENERGY_RELAY_CUTOFF" if relay_triggered else "ENERGY_WASTAGE",
-            description=f"[{room_name}] {detail} (Saved ~{kwh_saved:.4f} kWh)",
-            frame=frame
+            event_type="ENERGY_WASTAGE",
+            description=f"[{room_name}] {detail}",
+            frame=frame,
+            video_path=video_path
         )
 
     def fetch_recent_security_events(self, limit: int = 30):
