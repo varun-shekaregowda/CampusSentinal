@@ -1,0 +1,38 @@
+\chapter{System Block Diagram}
+
+\section{Unified Multi-Camera Pipeline Block Diagram}
+
+Figure~\ref{fig:block-arch} summarizes the end-to-end hardware-to-browser block structure of Campus Sentinel, spanning local video capture, isolated \texttt{CameraPipeline} worker processes, mode-specific AI analyzers, atomic forensic clip encoding, SQLite storage, and the FastAPI/WebSocket command-center interface.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\textwidth]{images/arch_diagram.png}
+    \caption{Campus Sentinel System Block Diagram}
+    \label{fig:block-arch}
+\end{figure}
+
+\section{Configured Demonstration Streams}
+
+Table~\ref{tab:active-config} lists the five camera streams currently configured in \texttt{storage/config.json} (four local MP4 evaluation feeds across all operational modes plus a live webcam test endpoint).
+
+\begin{table}[htbp]
+    \centering
+    \caption{Active Multi-Camera Configuration (\texttt{storage/config.json})}
+    \label{tab:active-config}
+    \small
+    \begin{tabular}{|l|l|l|p{5.2cm}|}
+        \hline
+        \textbf{Camera ID} & \textbf{Name} & \textbf{Mode} & \textbf{Source Path} \\
+        \hline
+        \texttt{fa77b7ae} & Exam Hall Rear & \texttt{EXAM\_REAR} & \texttt{storage/model school-Channel 51.MP4} \\
+        \hline
+        \texttt{0d7d3954} & Terrace & \texttt{SECURITY} & \texttt{storage/WhatsApp Video 2026-10-26 at 9.54.09 PM.mp4} \\
+        \hline
+        \texttt{f4a5b6d8} & Room & \texttt{ENERGY} & \texttt{storage/fan and light real.mp4} \\
+        \hline
+        \texttt{41c864ce} & Exan Hall Front & \texttt{EXAM\_FRONT} & \texttt{storage/gemini\_generated\_video\_f62373fb.mp4} \\
+        \hline
+        \texttt{4b1e2709} & test\_webcam & \texttt{SECURITY} & \texttt{0} (Local Webcam Index) \\
+        \hline
+    \end{tabular}
+\end{table}

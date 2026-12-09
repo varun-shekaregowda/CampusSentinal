@@ -58,14 +58,16 @@
 
         /* Command Header */
         .header {
-            height: 58px;
-            background: rgba(7, 11, 18, 0.88);
-            backdrop-filter: blur(16px);
-            padding: 0 22px;
+            height: 60px;
+            background: rgba(7, 11, 18, 0.78);
+            backdrop-filter: blur(10px);
+            -webkit-backdrop-filter: blur(10px);
+            padding: 0 24px;
             display: flex;
             justify-content: space-between;
             align-items: center;
-            border-bottom: 1px solid var(--border-hairline);
+            border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+            box-shadow: 0 4px 24px rgba(0, 0, 0, 0.35);
             position: relative;
             z-index: 100;
         }
@@ -77,9 +79,9 @@
         }
 
         .brand-mark {
-            width: 32px;
-            height: 32px;
-            border-radius: 8px;
+            width: 34px;
+            height: 34px;
+            border-radius: 9px;
             background: linear-gradient(135deg, rgba(34, 211, 238, 0.18), rgba(20, 184, 166, 0.1));
             border: 1px solid var(--border-strong);
             display: flex;
@@ -87,7 +89,7 @@
             justify-content: center;
             color: var(--accent-cyan);
             font-size: 16px;
-            box-shadow: 0 0 16px rgba(34, 211, 238, 0.15);
+            box-shadow: 0 0 16px rgba(34, 211, 238, 0.16);
         }
 
         .header h1 {
@@ -95,11 +97,11 @@
             font-family: var(--font-display);
             font-size: 18px;
             font-weight: 700;
-            letter-spacing: 0.4px;
+            letter-spacing: 0.3px;
             color: var(--text-primary);
             display: flex;
             align-items: center;
-            gap: 10px;
+            gap: 12px;
         }
 
         .header-subtitle {
@@ -107,28 +109,28 @@
             font-size: 10px;
             font-weight: 600;
             color: var(--accent-cyan);
-            letter-spacing: 1.2px;
+            letter-spacing: 1.1px;
             text-transform: uppercase;
-            padding: 3px 8px;
-            border-radius: 4px;
-            background: rgba(34, 211, 238, 0.08);
-            border: 1px solid rgba(34, 211, 238, 0.25);
+            padding: 3px 9px;
+            border-radius: 5px;
+            background: rgba(34, 211, 238, 0.09);
+            border: 1px solid rgba(34, 211, 238, 0.28);
         }
 
         .header-right {
             display: flex;
             align-items: center;
-            gap: 10px;
+            gap: 8px;
         }
 
         .telemetry-pill {
             display: flex;
             align-items: center;
             gap: 7px;
-            padding: 5px 11px;
-            border-radius: 6px;
-            background: var(--bg-panel);
-            border: 1px solid var(--border-hairline);
+            padding: 5px 10px;
+            border-radius: 7px;
+            background: rgba(13, 20, 34, 0.85);
+            border: 1px solid rgba(255, 255, 255, 0.08);
             font-family: var(--font-mono);
             font-size: 11px;
             font-weight: 600;
@@ -136,10 +138,28 @@
             color: var(--text-secondary);
         }
 
+        .edge-status-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            flex-shrink: 0;
+            background: var(--status-warn);
+            box-shadow: 0 0 8px rgba(245, 158, 11, 0.6);
+        }
+        .edge-status-dot.live {
+            background: var(--status-healthy);
+            box-shadow: 0 0 9px rgba(16, 185, 129, 0.85);
+            animation: liveDotPulse 1.6s infinite ease-in-out;
+        }
+        .edge-status-dot.offline {
+            background: var(--status-crit);
+            box-shadow: 0 0 8px rgba(244, 63, 94, 0.7);
+        }
+
         /* Main Workspace */
         .dashboard {
             display: flex;
-            height: calc(100vh - 58px);
+            height: calc(100vh - 60px);
         }
 
         /* Video Matrix */
@@ -159,13 +179,18 @@
             aspect-ratio: 16 / 9;
             position: relative;
             overflow: hidden;
-            border: 1px solid var(--border-hairline);
-            border-radius: 10px;
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            border-radius: 12px;
             display: flex;
             align-items: center;
             justify-content: center;
-            transition: border-color 0.25s ease, box-shadow 0.25s ease;
-            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+            transition: border-color 0.25s ease, box-shadow 0.25s ease, transform 0.2s ease;
+            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58);
+        }
+
+        .camera-card:hover {
+            border-color: rgba(56, 189, 248, 0.36);
+            box-shadow: 0 16px 38px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(56, 189, 248, 0.1);
         }
 
         .camera-card::before {
@@ -173,7 +198,7 @@
             position: absolute;
             inset: 0;
             pointer-events: none;
-            background: linear-gradient(180deg, rgba(7, 11, 18, 0.55) 0%, transparent 22%, transparent 78%, rgba(7, 11, 18, 0.72) 100%);
+            background: linear-gradient(180deg, rgba(7, 11, 18, 0.72) 0%, rgba(7, 11, 18, 0.24) 18%, transparent 30%, transparent 76%, rgba(7, 11, 18, 0.78) 100%);
             z-index: 2;
         }
 
@@ -214,10 +239,10 @@
 
         .camera-card.enlarged {
             position: fixed;
-            top: 58px;
+            top: 60px;
             left: 0;
             width: 100vw;
-            height: calc(100vh - 58px);
+            height: calc(100vh - 60px);
             z-index: 9999;
             border-radius: 0;
             border: none;
@@ -237,7 +262,8 @@
             top: 0;
             left: 0;
             right: 0;
-            padding: 10px 12px;
+            padding: 11px 13px 18px 13px;
+            background: linear-gradient(to bottom, rgba(7, 11, 18, 0.88), rgba(7, 11, 18, 0));
             display: flex;
             justify-content: space-between;
             align-items: center;
@@ -334,37 +360,38 @@
 
         .rec-badge {
             position: absolute;
-            top: 44px;
-            right: 12px;
+            top: 40px;
+            right: 13px;
             background: var(--status-crit);
             color: #fff;
             font-family: var(--font-mono);
-            font-size: 10px;
+            font-size: 9.5px;
             font-weight: 700;
-            padding: 3px 8px;
+            padding: 2px 7px;
             border-radius: 4px;
             z-index: 10;
-            letter-spacing: 0.8px;
+            letter-spacing: 0.7px;
             display: none;
             box-shadow: 0 0 12px rgba(244, 63, 94, 0.65);
             animation: blinkRec 1s infinite;
         }
         .paused-badge {
             position: absolute;
-            top: 44px;
-            left: 12px;
-            background: rgba(7, 11, 18, 0.84);
+            top: 40px;
+            left: 13px;
+            background: rgba(7, 11, 18, 0.88);
             color: #fbbf24;
             border: 1px solid rgba(245, 158, 11, 0.45);
             font-family: var(--font-mono);
-            font-size: 10px;
+            font-size: 9.5px;
             font-weight: 700;
-            padding: 3px 8px;
+            padding: 2px 7px;
             border-radius: 4px;
             z-index: 10;
-            letter-spacing: 0.8px;
+            letter-spacing: 0.7px;
             display: none;
             backdrop-filter: blur(6px);
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
         }
         .speed-btn {
             display: none;
@@ -446,12 +473,12 @@
 
         /* Energy & Zone Telemetry HUD */
         .energy-hud {
-            padding: 14px 16px;
-            background: linear-gradient(180deg, rgba(13, 20, 34, 0.95) 0%, rgba(10, 15, 26, 0.85) 100%);
-            border-bottom: 1px solid var(--border-hairline);
+            padding: 16px;
+            background: linear-gradient(180deg, rgba(13, 20, 34, 0.96) 0%, rgba(10, 15, 26, 0.88) 100%);
+            border-bottom: 1px solid rgba(255, 255, 255, 0.08);
             display: flex;
             flex-direction: column;
-            gap: 10px;
+            gap: 11px;
         }
 
         .hud-header {
@@ -486,28 +513,36 @@
         .hud-grid {
             display: grid;
             grid-template-columns: repeat(2, 1fr);
-            gap: 8px;
+            gap: 10px;
         }
 
         .hud-stat-box {
-            background: rgba(7, 11, 18, 0.75);
-            border: 1px solid rgba(148, 163, 184, 0.1);
-            border-radius: 8px;
-            padding: 9px 11px;
+            background: rgba(7, 11, 18, 0.78);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            border-radius: 9px;
+            padding: 10px 12px;
             display: flex;
             flex-direction: column;
-            gap: 2px;
-            transition: border-color 0.2s ease;
+            gap: 3px;
+            transition: border-color 0.2s ease, box-shadow 0.2s ease;
         }
         .hud-stat-box:hover {
             border-color: var(--border-strong);
+            box-shadow: 0 4px 14px rgba(0, 0, 0, 0.3);
+        }
+
+        .hud-stat-box.wastage-box {
+            padding: 10px 12px;
+            background: linear-gradient(135deg, rgba(7, 11, 18, 0.85) 0%, rgba(245, 158, 11, 0.05) 100%);
+            border-color: rgba(245, 158, 11, 0.2);
+            box-shadow: 0 0 18px rgba(245, 158, 11, 0.05);
         }
 
         .hud-label {
             font-family: var(--font-mono);
             font-size: 9.5px;
             font-weight: 600;
-            color: var(--text-muted);
+            color: #94a3b8;
             text-transform: uppercase;
             letter-spacing: 0.6px;
             display: flex;
@@ -530,6 +565,9 @@
             font-size: 10.5px;
             color: var(--text-secondary);
             font-weight: 500;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
         }
 
         .spinning-fan {
@@ -559,13 +597,14 @@
         }
 
         .hud-action-banner {
-            padding: 8px 11px;
-            border-radius: 6px;
+            padding: 9px 12px;
+            border-radius: 7px;
             font-family: var(--font-mono);
             font-size: 10.5px;
             font-weight: 600;
-            background: rgba(16, 185, 129, 0.1);
-            border: 1px solid rgba(16, 185, 129, 0.25);
+            background: rgba(16, 185, 129, 0.09);
+            border: 1px solid rgba(16, 185, 129, 0.26);
+            box-shadow: 0 0 16px rgba(16, 185, 129, 0.08);
             color: #34d399;
             display: flex;
             align-items: center;
@@ -574,13 +613,15 @@
             transition: all 0.25s ease;
         }
         .hud-action-banner.countdown {
-            background: rgba(245, 158, 11, 0.14);
-            border-color: rgba(245, 158, 11, 0.4);
+            background: rgba(245, 158, 11, 0.13);
+            border-color: rgba(245, 158, 11, 0.38);
+            box-shadow: 0 0 16px rgba(245, 158, 11, 0.1);
             color: #fbbf24;
         }
         .hud-action-banner.cutoff {
-            background: rgba(244, 63, 94, 0.14);
-            border-color: rgba(244, 63, 94, 0.45);
+            background: rgba(244, 63, 94, 0.13);
+            border-color: rgba(244, 63, 94, 0.42);
+            box-shadow: 0 0 16px rgba(244, 63, 94, 0.12);
             color: #fda4af;
         }
 
@@ -591,7 +632,7 @@
             justify-content: space-between;
             align-items: center;
             background: rgba(7, 11, 18, 0.55);
-            border-bottom: 1px solid var(--border-hairline);
+            border-bottom: 1px solid rgba(255, 255, 255, 0.08);
             gap: 8px;
         }
         .sidebar-title {
@@ -603,23 +644,37 @@
             text-transform: uppercase;
         }
 
-        .filter-group { display: flex; gap: 4px; }
+        .filter-group { display: flex; gap: 4px; align-items: center; }
         .filter-pill {
-            background: transparent;
-            border: 1px solid rgba(148, 163, 184, 0.18);
+            background: rgba(255, 255, 255, 0.03);
+            border: 1px solid rgba(255, 255, 255, 0.08);
             color: var(--text-secondary);
             font-family: var(--font-mono);
             font-size: 10px;
             font-weight: 600;
             padding: 3px 8px;
-            border-radius: 5px;
+            border-radius: 999px;
             cursor: pointer;
             transition: all 0.18s;
         }
-        .filter-pill.active, .filter-pill:hover {
-            background: rgba(34, 211, 238, 0.14);
+        .filter-pill:hover {
+            background: rgba(34, 211, 238, 0.1);
+            border-color: rgba(34, 211, 238, 0.4);
+            color: var(--text-primary);
+        }
+        .filter-pill.active {
+            background: rgba(34, 211, 238, 0.18);
             border-color: var(--accent-cyan);
             color: var(--accent-cyan);
+            box-shadow: 0 0 10px rgba(34, 211, 238, 0.18);
+        }
+
+        .alerts-wrapper {
+            flex: 1;
+            position: relative;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
         }
 
         .alerts-container {
@@ -629,6 +684,22 @@
             display: flex;
             flex-direction: column;
             gap: 8px;
+        }
+
+        .alerts-empty {
+            position: absolute;
+            inset: 0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            text-align: center;
+            padding: 24px;
+            color: var(--text-muted);
+            font-family: var(--font-mono);
+            font-size: 11.5px;
+            line-height: 1.5;
+            pointer-events: none;
         }
 
         /* Incident Feed Cards */
@@ -709,6 +780,16 @@
         button.primary:hover {
             transform: translateY(-1px);
             box-shadow: 0 4px 18px rgba(34, 211, 238, 0.38);
+        }
+        button.secondary-btn {
+            background: rgba(255, 255, 255, 0.045);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            color: var(--text-primary);
+        }
+        button.secondary-btn:hover {
+            background: rgba(34, 211, 238, 0.1);
+            border-color: rgba(34, 211, 238, 0.42);
+            color: var(--accent-cyan);
         }
         button.danger {
             background: rgba(244, 63, 94, 0.14);
@@ -839,7 +920,7 @@
             <div class="brand-mark">🛡️</div>
             <h1>
                 Campus Sentinel
-                <span class="header-subtitle">Phase 3 // Edge Telemetry</span>
+                <span class="header-subtitle">EDGE AI // COMMAND CENTER</span>
             </h1>
         </div>
         <div class="header-right">
@@ -851,11 +932,12 @@
                 <span id="header-occ-total" style="color:var(--status-healthy);">0</span>
             </div>
             <div class="telemetry-pill">
-                <span id="connection-status" style="color:#f59e0b;">🟡 Connecting...</span>
+                <span class="edge-status-dot" id="edge-status-dot"></span>
+                <span id="connection-status" style="color:#f59e0b;">Connecting...</span>
             </div>
-            <button id="btn-play-all" onclick="toggleAllPlayback()" title="Start or Pause all camera feeds">▶ Play All</button>
-            <button class="primary" onclick="openClips()">🎬 Saved Clips</button>
-            <button class="primary" onclick="openSettings()">⚙️ Config & Feeds</button>
+            <button id="btn-play-all" class="primary" onclick="toggleAllPlayback()" title="Start or Pause all camera feeds">▶ Play All</button>
+            <button class="secondary-btn" onclick="openClips()">🎬 Saved Clips</button>
+            <button class="secondary-btn" onclick="openSettings()">⚙️ Config & Feeds</button>
         </div>
     </div>
 
@@ -922,12 +1004,12 @@
                         <div class="hud-value" style="margin-top:2px;">
                             <span id="hud-relay" class="relay-pill online">MONITOR</span>
                         </div>
-                        <div class="hud-sub" id="hud-relay-sub">Manual Cut-Off / IoT Relay Ready</div>
+                        <div class="hud-sub" id="hud-relay-sub">Alert-Only Monitoring</div>
                     </div>
                 </div>
 
                 <!-- Estimated Energy Wasted -->
-                <div class="hud-stat-box" style="padding: 9px 12px;">
+                <div class="hud-stat-box wastage-box">
                     <div class="hud-label">
                         <span>Estimated Energy Wasted</span>
                         <span id="hud-active-load" style="color:#f59e0b;">0 W Active</span>
@@ -964,7 +1046,13 @@
             </div>
 
             <!-- Alert Items List -->
-            <div class="alerts-container" id="alerts"></div>
+            <div class="alerts-wrapper">
+                <div class="alerts-container" id="alerts"></div>
+                <div class="alerts-empty" id="alerts-empty-state">
+                    <span style="font-size:18px; margin-bottom:6px; opacity:0.65;">🛡️</span>
+                    <span>No active incidents &mdash; monitoring live feeds</span>
+                </div>
+            </div>
         </div>
     </div>
 
@@ -1088,6 +1176,7 @@
         function clearIncidentStream() {
             const container = document.getElementById('alerts');
             if (container) container.innerHTML = '';
+            updateAlertsEmptyState();
             showToast('Incident stream cleared for demo', 'ok');
         }
 
@@ -1435,6 +1524,14 @@
             applyFilter();
         }
 
+        function updateAlertsEmptyState() {
+            const emptyEl = document.getElementById('alerts-empty-state');
+            if (!emptyEl) return;
+            const visibleCount = Array.from(document.querySelectorAll('#alerts .alert-item'))
+                .filter(el => el.style.display !== 'none').length;
+            emptyEl.style.display = visibleCount === 0 ? 'flex' : 'none';
+        }
+
         function applyFilter() {
             const items = document.querySelectorAll('.alert-item');
             items.forEach(el => {
@@ -1445,6 +1542,7 @@
                     el.style.display = 'none';
                 }
             });
+            updateAlertsEmptyState();
         }
 
         async function loadEvents() {
@@ -1453,6 +1551,7 @@
                 const events = await res.json();
                 document.getElementById('alerts').innerHTML = '';
                 events.forEach(ev => appendAlertHtml(ev, false));
+                updateAlertsEmptyState();
             } catch (e) {
                 console.error("Error loading events:", e);
             }
@@ -1465,13 +1564,16 @@
 
         function setEdgeStatus(connected) {
             const el = document.getElementById('connection-status');
+            const dot = document.getElementById('edge-status-dot');
             if (!el) return;
             if (connected) {
-                el.innerText = '🟢 EDGE LIVE';
+                el.innerText = 'EDGE LIVE';
                 el.style.color = '#10b981';
+                if (dot) dot.className = 'edge-status-dot live';
             } else {
-                el.innerText = '🔴 Reconnecting...';
+                el.innerText = 'Reconnecting...';
                 el.style.color = '#f43f5e';
+                if (dot) dot.className = 'edge-status-dot offline';
             }
         }
 

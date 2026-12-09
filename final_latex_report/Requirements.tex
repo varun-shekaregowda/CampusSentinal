@@ -1,0 +1,84 @@
+\chapter{Requirements Specification}
+
+\section{Functional and Non-Functional Requirements}
+
+\subsection{Functional Requirements}
+
+\begin{itemize}
+    \item \textbf{FR1 (Multi-Camera Management):} The system shall allow administrators to add, update, switch operational modes (\texttt{EXAM\_FRONT}, \texttt{EXAM\_REAR}, \texttt{EXAM}, \texttt{SECURITY}, \texttt{ENERGY}, \texttt{CLASSROOM}), upload MP4 test videos, and delete camera streams via REST APIs persisted to \texttt{storage/config.json}.
+    \item \textbf{FR2 (Paused Frame 0 Initialization):} For local video file inputs, the system shall initialize each pipeline in a paused state (\texttt{paused = True}), push Frame 0 to the MJPEG stream for preview, and keep AI inference idle until the user clicks \texttt{Play} or \texttt{Play All}.
+    \item \textbf{FR3 (Calibrated Malpractice Detection):} In exam modes, the system shall track students with ByteTrack, exclude one patrolling invigilator, skip border-clipped or low-confidence detections, calibrate per-student baseline offsets over 15 frames, and detect sustained Lateral Head Turns, 180\textdegree{} Backward Turns, and Cross-Desk Arm Reaches over a 1.8\,s trigger window.
+    \item \textbf{FR4 (Suspect-Only Rendering):} In exam modes, the system shall omit bounding boxes and skeletons for normal students and flags $<35\%$, render Amber \texttt{SUSPICION} boxes for $35\%\text{--}99\%$, and lock Red \texttt{MALPRACTICE DETECTED} boxes at $100\%$ with compact reason pills.
+    \item \textbf{FR5 (Perimeter Security \& Loitering):} In \texttt{SECURITY} mode, the system shall gate YOLO inference via MOG2 motion detection, filter non-human artifacts, check polygon ROI footpoints, detect directional entries, and escalate intrusions exceeding 3.0\,s dwell time to \texttt{LOITERING}.
+    \item \textbf{FR6 (Alert-Only Energy Wastage Monitoring):} In \texttt{ENERGY} mode, the system shall evaluate illumination ($\ge 65.0$\,Lux) and top-35\% ceiling-fan rotation when occupancy is zero, trigger an \texttt{ENERGY WASTAGE} alert after 5.0\,s, and integrate real-time wasted \texttt{Wh} and \texttt{kWh}.
+    \item \textbf{FR7 (Evidence Saving and Live Alerts):} Save a snapshot and playable MP4/WebM video clip for every confirmed Exam, Security, or Energy alert, log it in SQLite, and push it live to the web dashboard.
+\end{itemize}
+
+\subsection{Non-Functional Requirements}
+
+\begin{itemize}
+    \item \textbf{NFR1 (Process Isolation):} Each camera pipeline shall run in an independent OS process so model inference on one feed does not block HTTP/WebSocket serving or peer camera streams.
+    \item \textbf{NFR2 (Low-Latency Streaming):} Frame queues shall be bounded to \texttt{maxsize=1} with drop-oldest semantics so live MJPEG feeds remain responsive without queue buildup.
+    \item \textbf{NFR3 (Browser Codec Compatibility):} Exported evidence clips shall use H.264 (\texttt{libx264}, \texttt{yuv420p}, \texttt{+faststart}) or VP8/VP9 WebM written atomically via temporary files so HTML5 \texttt{<video>} players decode them reliably on the first load.
+    \item \textbf{NFR4 (Edge CPU Efficiency):} Static scenes in \texttt{SECURITY} and \texttt{ENERGY} modes shall bypass neural inference via \texttt{MotionGator}, waking periodically on a 25-frame heartbeat failsafe.
+    \item \textbf{NFR5 (Privacy \& On-Premise Execution):} All video processing, evidence storage, and telemetry delivery shall operate locally without external cloud transmission.
+\end{itemize}
+
+\section{Hardware and Software Requirements}
+
+\subsection{Hardware Requirements}
+
+Table~\ref{tab:hardware_req} specifies the local edge workstation hardware required to run concurrent multi-camera inference and video encoding.
+
+\begin{table}[H]
+    \centering
+    \caption{Hardware Requirements}
+    \label{tab:hardware_req}
+    \begin{tabular}{|l|p{6.0cm}|p{5.5cm}|}
+        \hline
+        \textbf{Component} & \textbf{Specification} & \textbf{Purpose} \\
+        \hline
+        Processor & Multi-core x86\_64 CPU (Intel Core i5/i7 or AMD Ryzen 5/7, 6+ cores recommended) & Parallel \texttt{mp.Process} execution for 4+ concurrent camera pipelines \\
+        \hline
+        Memory (RAM) & Minimum 8\,GB DDR4 (16\,GB recommended) & Simultaneous YOLOv8 model weights, 900-frame ring buffers, and FastAPI workers \\
+        \hline
+        GPU (Optional) & NVIDIA CUDA-capable GPU (4\,GB+ VRAM) & Accelerated Ultralytics YOLO inference when available \\
+        \hline
+        Storage & 20\,GB+ available SSD space & Model weights (\texttt{.pt}), MP4/WebM clips, JPEG snapshots, and SQLite DB \\
+        \hline
+        Camera Inputs & IP/RTSP CCTV cameras, USB webcams, or local MP4 files & Multi-angle examination, perimeter, and classroom video ingestion \\
+        \hline
+    \end{tabular}
+\end{table}
+\FloatBarrier
+
+\subsection{Software Requirements}
+
+Table~\ref{tab:software_req} lists the core Python frameworks, computer vision models, and storage tools used in Campus Sentinel.
+
+\begin{table}[H]
+    \centering
+    \caption{Software Requirements}
+    \label{tab:software_req}
+    \footnotesize
+    \begin{tabular}{|p{3.2cm}|p{3.8cm}|p{7.0cm}|}
+        \hline
+        \textbf{Software / Library} & \textbf{Version / Variant} & \textbf{Usage} \\
+        \hline
+        Python & 3.9+ & Core runtime, \texttt{multiprocessing}, and \texttt{asyncio} orchestration \\
+        \hline
+        FastAPI \& Uvicorn & ASGI / WebSockets & REST APIs, MJPEG \texttt{/video\_feed}, and \texttt{/ws/alerts} telemetry \\
+        \hline
+        Ultralytics YOLOv8 & \texttt{yolov8n-pose.pt}, \texttt{yolov8n.pt} & 17-keypoint pose estimation, person detection, and ByteTrack \\
+        \hline
+        OpenCV (\texttt{cv2}) & 4.x & Frame capture, MOG2 \texttt{MotionGator}, ROI tests, and HUD overlays \\
+        \hline
+        FFmpeg & CLI (\texttt{libx264}) & Browser-playable H.264 MP4 encoding with \texttt{+faststart} \\
+        \hline
+        SQLite3 & Embedded Engine & Persistence of \texttt{events}, \texttt{security\_events}, \texttt{energy\_events}, \texttt{energy\_summary} \\
+        \hline
+        HTML5 / CSS3 / JS & Jinja2 Templates & Obsidian command-center dashboard (\texttt{ui/templates/index.html}) \\
+        \hline
+    \end{tabular}
+\end{table}
+\FloatBarrier

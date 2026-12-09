@@ -26,5 +26,12 @@
         "url": "storage\\gemini_generated_video_f62373fb.mp4",
         "mode": "EXAM_FRONT",
         "roi": []
+    },
+    {
+        "id": "4b1e2709",
+        "name": "test_webcam",
+        "url": "0",
+        "mode": "SECURITY",
+        "roi": []
     }
 ]

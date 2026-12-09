@@ -1,0 +1,113 @@
+\chapter{Implementation}
+
+This chapter details the concrete algorithms, calibrated thresholds, forensic clip encoder, and command-center web dashboard implemented in Campus Sentinel. All parameters reported below are taken directly from \texttt{core/inference.py}, \texttt{core/event\_manager.py}, \texttt{run.py}, and \texttt{ui/templates/index.html}.
+
+\section{Pre-Trained Models, Motion Gating, and Startup Behavior}
+
+Campus Sentinel utilizes two lightweight Ultralytics YOLOv8 models \cite{bib:yolov8} paired with ByteTrack \cite{bib:bytetrack} (\texttt{tracker="bytetrack.yaml"}):
+\begin{itemize}
+    \item \texttt{yolov8n-pose.pt} (\texttt{classes=[0]}, \texttt{conf=0.15}, \texttt{imgsz=736}) for \texttt{EXAM}, \texttt{EXAM\_FRONT}, and \texttt{EXAM\_REAR} modes, outputting 17 COCO body keypoints per tracked student.
+    \item \texttt{yolov8n.pt} (\texttt{classes=[0]}, \texttt{conf=0.25}) for \texttt{SECURITY}, \texttt{ENERGY}, and \texttt{CLASSROOM} modes.
+\end{itemize}
+
+To minimize CPU load on stationary scenes in \texttt{SECURITY} and \texttt{ENERGY} modes, \texttt{MotionGator} applies OpenCV MOG2 background subtraction \cite{bib:mog2,bib:opencv} (\texttt{detectShadows=True}, \texttt{varThreshold=50}, \texttt{history=500}) followed by $5\times 5$ morphological opening and closing. YOLO inference runs only when at least one foreground contour exceeds \texttt{min\_area = 800}\,px$^2$ or when the periodic failsafe heartbeat (\texttt{frame\_counter \% 25 == 0}) triggers.
+
+For local video file sources (\texttt{is\_file = True}), \texttt{CameraPipeline} initializes with \texttt{self.paused = True}, immediately reads and resizes Frame~0 to $1280\times 720$, pushes Frame~0 into \texttt{frame\_queue} for preview, and keeps \texttt{inference\_loop()} idle until playback starts.
+
+\section{Module 1: Exam Malpractice Detection}
+
+In conventional pose-based monitoring prototypes, naive downward head-pitch and hidden-hand rules generated severe false positives because students naturally look down while writing and desks occlude wrists. Campus Sentinel removes both rules completely and introduces three calibrated safeguards inside \texttt{ExamMalpracticeAnalyzer} (\texttt{core/inference.py}):
+
+\subsection{Frame-Border Guard and Universal Baseline Calibration}
+Before evaluating head orientation, \texttt{analyze\_student()} applies a quality guard that skips any frame where the bounding box touches the extreme lens border ($x_1 < 45$ or $x_2 > W - 45$), either shoulder confidence falls below $0.50$, or $\text{shoulder\_width} < 28.0$\,px.
+
+For every valid student track, the analyzer computes the normalized horizontal nose-to-shoulder offset:
+\begin{equation}
+\text{current\_offset} = \frac{x_{\text{nose}} - \frac{1}{2}(x_{\text{L\_sh}} + x_{\text{R\_sh}})}{\|\mathbf{p}_{\text{L\_sh}} - \mathbf{p}_{\text{R\_sh}}\|_2 + 10^{-6}}
+\end{equation}
+Over the first $15$ valid frames, a per-student personal neutral baseline $b_i$ is learned by running average. Thereafter, whenever the student is unflagged ($\text{tracker}_i = 0.0$), $b_i$ adapts slowly via Exponential Moving Average ($\alpha = 0.015$):
+\begin{equation}
+b_i \leftarrow 0.985\,b_i + 0.015\,\text{current\_offset}
+\end{equation}
+
+Three high-signal malpractice triggers are evaluated:
+\begin{enumerate}
+    \item \textbf{Lateral Head Turn:} When $\text{nose\_conf} > 0.45$ and $\text{frames} \ge 15$, flagged if $\Delta = |\text{current\_offset} - b_i|$ exceeds $0.26$ in the center zone ($0.20 \le \text{norm\_x} \le 0.80$) or $0.34$ in the outer zone.
+    \item \textbf{180\textdegree{} Backward Turn:} Flagged when $\text{nose\_conf} < 0.15$ and both ear confidences $< 0.20$ while both shoulders remain visible.
+    \item \textbf{Cross-Desk Arm Reach:} Flagged when either wrist ($\text{conf} > 0.55$) extends horizontally more than $1.35 \times \text{shoulder\_width}$ outside the student's shoulder span.
+\end{enumerate}
+
+\subsection{Temporal Persistence, Flicker Grace, and Suspect-Only Rendering}
+Algorithm~\ref{alg:exam} summarizes the wall-clock persistence logic. Suspicion accumulates over elapsed frame time $\Delta t$ toward \texttt{trigger\_sec = 1.8}\,s. When a frame is clean, a \texttt{FLICKER\_GRACE\_SEC = 0.25}\,s grace window holds the meter against noisy pose drops before decaying at \texttt{DECAY\_RATE = 1.0}\,s/s. In \texttt{process\_exam()}, normal students and scores $< 35\%$ remain completely unboxed; $35\%\text{--}99\%$ render an Amber \texttt{SUSPICION} box; and $100\%$ lock Red (\texttt{CONFIRMED} / \texttt{MALPRACTICE DETECTED}) in \texttt{confirmed\_malpractice\_ids} with compact pills (\texttt{HEAD TURN}, \texttt{ARM REACH}, \texttt{180 TURN}) until cleared via \texttt{/api/clear\_warning}.
+
+\begin{algorithm}[H]
+\caption{Exam Malpractice Persistence and Baseline Calibration}
+\label{alg:exam}
+\begin{algorithmic}[1]
+\Require Tracked student $(id, \mathbf{b}, \mathbf{k}, \mathbf{c}, W)$, elapsed $\Delta t$
+\Ensure Status $\in \{\text{INVIGILATOR}, \text{CONFIRMED}, \text{SUSPICION}, \text{NORMAL}\}$
+\If{$id == \text{active\_invigilator\_id}$}
+    \State Reset tracker $[id] \gets 0$ and \Return \text{INVIGILATOR}
+\EndIf
+\If{$id \in \text{confirmed\_malpractice\_ids}$}
+    \State \Return \text{CONFIRMED} (Red locked until cleared)
+\EndIf
+\If{$b_{x1} < 45$ \textbf{or} $b_{x2} > W - 45$ \textbf{or} $\min(c_{\text{L\_sh}}, c_{\text{R\_sh}}) < 0.50$ \textbf{or} $w_{\text{sh}} < 28$}
+    \State $\text{is\_suspicious} \gets \text{False}$
+\Else
+    \State Update personal baseline $b_{id}$ (15-frame warmup; EMA $\alpha=0.015$ if clean)
+    \State Evaluate Lateral Head Turn ($\Delta > 0.26$ center / $0.34$ outer), 180\textdegree{} Turn, Arm Reach ($>1.35\,w_{\text{sh}}$)
+\EndIf
+\If{\text{is\_suspicious}}
+    \State $\text{tracker}[id] \gets \min(1.8,\, \text{tracker}[id] + \Delta t)$; $\text{last\_sus}[id] \gets t_{\text{now}}$
+\ElsIf{$t_{\text{now}} - \text{last\_sus}[id] > 0.25$}
+    \State $\text{tracker}[id] \gets \max(0.0,\, \text{tracker}[id] - 1.0 \cdot \Delta t)$
+\EndIf
+\State $\text{level} \gets \text{tracker}[id] / 1.8$
+\If{$\text{level} \ge 1.0$} lock $id$ in \text{confirmed\_malpractice\_ids} and \Return \text{CONFIRMED}
+\ElsIf{$\text{level} \ge 0.35$} \Return \text{SUSPICION} (Amber)
+\Else\ \Return \text{NORMAL} (Unboxed)
+\EndIf
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Perspective-Aware Single-Invigilator Roaming Tracker}
+To prevent students who briefly stand up at their desks from being treated as invigilators---while still locking an invigilator walking straight toward the lens down an aisle---\texttt{update\_invigilator\_tracker()} tracks each person's bottom-center foot span $\text{foot\_span}$, bounding-box height growth $\text{height\_growth} = h_{\max} - h_{\min}$, walking path length (steps $\ge 4.0$\,px), and standing ratio ($h/w \ge 1.55$ and $h \ge 120$\,px, or visible knee/ankle keypoints $13\text{--}16$ with $\text{conf} > 0.35$). A single candidate with the highest $\max(\text{foot\_span}, \text{height\_growth})$ is elected when:
+\begin{equation}
+\begin{aligned}
+(\text{foot\_span} \ge 45\,\text{px} &\lor \text{height\_growth} \ge 55\,\text{px}) \\
+&\land \text{path\_length} \ge 60\,\text{px} \land \text{standing\_ratio} \ge 0.60 \land \text{frames} \ge 8
+\end{aligned}
+\end{equation}
+Once locked as \texttt{active\_invigilator\_id}, the role remains sticky even if the invigilator pauses or bends over a desk, releasing only if unseen for $>6.0$\,s, and renders only a low-profile cyan \texttt{INVIGILATOR} pill.
+
+\section{Module 2: Restricted Perimeter Security}
+
+To monitor restricted areas such as campus terraces, rooftops, and after-hours corridors without excessive CPU consumption, \texttt{process\_security()} in \texttt{core/inference.py} implements a multi-stage perimeter intrusion and loitering pipeline:
+
+\begin{enumerate}
+    \item \textbf{Motion Gating and Tracking:} Incoming frames first pass through \texttt{MotionGator}. When no foreground motion exceeds \texttt{min\_area = 800}\,px$^2$ (outside the 25-frame heartbeat) and no prior intrusion is active, cached detections are returned immediately. Otherwise, \texttt{yolov8n.pt} runs with ByteTrack (\texttt{classes=[0]}, \texttt{conf=0.25}) to assign persistent \texttt{track\_id}s.
+    \item \textbf{False-Alarm Filtering (\texttt{\_filter\_false\_alarm}):} Each detection box is validated against human geometry constraints: bounding area $A \in [500, 500000]$\,px$^2$ (with an $800$\,px$^2$ fallback check) and aspect ratio $h/w \in [0.6, 5.5]$ to reject wind-blown leaves, debris, and wide shadows.
+    \item \textbf{Polygon ROI Footpoint Verification (\texttt{is\_in\_roi}):} For every valid person box $(x_1, y_1, x_2, y_2)$, both the bottom-center footpoint $\bigl(\frac{x_1+x_2}{2}, y_2\bigr)$ and box center are tested against the configured restricted polygon via \texttt{cv2.pointPolygonTest()}. When no custom ROI polygon is configured in \texttt{SECURITY} mode, the entire frame is treated as restricted.
+    \item \textbf{Directional Entry Vector (\texttt{\_compute\_directional\_entry}):} A 15-frame footpoint trajectory (\texttt{track\_history[track\_id]}) is maintained for each tracked person. Comparing the point 5 frames prior against the current footpoint detects outside-to-inside boundary crossings whenever displacement $\text{disp} \ge 15$\,px, tagging the event as \texttt{DIRECTIONAL\_ENTRY} alongside its $(dx, dy)$ vector.
+    \item \textbf{Dwell-Time Loitering Escalation and 5.0\,s Debounce:} Upon zone entry, \texttt{track\_entry\_times[track\_id]} records the entry timestamp. If the intruder remains inside the restricted zone for $\text{dwell} > 3.0$\,s, the event escalates from \texttt{INTRUSION} / \texttt{DIRECTIONAL\_ENTRY} to \texttt{LOITERING} (severity \texttt{MEDIUM} vs.~\texttt{HIGH}). A $5.0$\,s per-track debounce (\texttt{track\_last\_alert\_time}) prevents log flooding while queuing \texttt{export\_security\_clip} to export an H.264/WebM evidence clip alongside a full-frame snapshot and a 20\,px-padded intruder crop into \texttt{security\_events} and \texttt{events}.
+    \item \textbf{Live Perimeter Overlay:} On the video stream, intruders receive red \texttt{ID:X [INTRUDER]} boxes, yellow trajectory trails, a semi-transparent red \texttt{[RESTRICTED PERIMETER]} polygon fill, and a flashing \texttt{RESTRICTED ZONE INTRUSION!} banner.
+\end{enumerate}
+
+\section{Module 3: Alert-Only Energy Wastage Monitoring}
+
+Campus Sentinel implements \textbf{Alert-Only Energy Wastage Monitoring} without assuming physical electrical relays. On every cycle, \texttt{process\_energy()} computes mean frame grayscale luminance ($\text{lights\_on} \iff \mu_{\text{gray}} \ge 65.0$\,Lux) and detects ceiling-fan rotation in the upper $35\%$ ROI via frame differencing ($\text{absdiff} > 18$, $\text{motion\_ratio} > 0.005$). Active load is assigned dynamically from calibrated classroom ratings:
+\begin{equation}
+P_{\text{active}} = \mathbb{I}(\text{lights\_on}) \cdot 80.0\,\text{W} + \mathbb{I}(\text{fans\_rotating}) \cdot 75.0\,\text{W}
+\end{equation}
+producing exact status labels (\texttt{Lights \& Fan ON}, \texttt{Lights ON}, \texttt{Ceiling Fan ON}, or \texttt{All OFF}). When occupancy drops to zero with $P_{\text{active}} > 0$, a $5.0$\,s grace timer runs. Once $\text{empty\_duration} \ge 5.0$\,s, the module enters \texttt{ENERGY\_WASTAGE} alert state and continuously integrates energy wasted over elapsed $\Delta t$:
+\begin{equation}
+E_{\text{Wh}} \leftarrow E_{\text{Wh}} + P_{\text{active}} \cdot \frac{\Delta t}{3600}, \qquad E_{\text{kWh}} = \frac{E_{\text{Wh}}}{1000}
+\end{equation}
+An \texttt{ENERGY\_WASTAGE} event and evidence clip are logged once per empty-room episode, while the on-video HUD (positioned at $y_1 = 55$ to avoid colliding with top-right HTML badges) and bottom alert banner continuously display active Watts and cumulative \texttt{Wh}/\texttt{kWh} wasted.
+
+\section{Universal Short-Clip Export and Command-Center UI}
+
+All three modules route alert evidence through \texttt{write\_browser\_playable\_clip()}, which snapshots whatever frames currently reside in the 900-frame rolling \texttt{frame\_buffer} (working cleanly even for short 3--10\,s clips with no 30\,s minimum). When FFmpeg is present on \texttt{PATH}, frames are piped into \texttt{libx264} (\texttt{-pix\_fmt yuv420p -preset ultrafast -movflags +faststart}) into a temporary \texttt{.tmp.mp4} file and atomically promoted via \texttt{os.replace()}, with OpenCV \texttt{avc1}/\texttt{VP80}/\texttt{VP90} fallback.
+
+The web dashboard (\texttt{ui/templates/index.html}) adopts an obsidian telemetry design (\texttt{\#070b12}/\texttt{\#0d1422}, \texttt{JetBrains Mono} tabular numerals) with a translucent glass header branded \texttt{EDGE AI // COMMAND CENTER}. It displays an animated emerald \texttt{EDGE LIVE} indicator upon WebSocket handshake, pairs a primary \texttt{Play All / Pause All} action button with secondary \texttt{Saved Clips} and \texttt{Config \& Feeds} triggers, applies dark top-gradient overlays and compact \texttt{PAUSED} badges on camera tiles, and renders mode-accurate card status pills (\texttt{MALPRACTICE DETECTED}, \texttt{INTRUSION DETECTED}, \texttt{ENERGY WASTAGE}). In the right sidebar, it reports \texttt{Alert-Only Monitoring} status alongside cumulative \texttt{Wh}/\texttt{kWh} wastage, filterable incident pills (\texttt{All}, \texttt{Perimeter}, \texttt{Energy}, \texttt{Exam}, \texttt{Clear}) with a centered idle message, and an Incident Modal that normalizes clip URLs to \texttt{/clips/<filename>} with up to 3 automatic 1\,s retries on \texttt{video.onerror}.

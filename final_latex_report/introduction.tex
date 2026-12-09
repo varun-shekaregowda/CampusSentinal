@@ -1,0 +1,43 @@
+\chapter{Introduction}
+
+University and college campuses deploy dense networks of Closed-Circuit Television (CCTV) cameras across examination halls, rooftops, restricted laboratories, and smart classrooms. In traditional Network Video Recorder (NVR) deployments, these cameras operate strictly as passive recording endpoints: human operators must manually monitor dozens of video feeds concurrently, leading to severe attention fatigue, missed violations, and reactive post-incident investigations rather than real-time situational awareness. Meanwhile, unmonitored classrooms routinely leave ceiling fans and lighting fixtures energized long after occupants depart, creating avoidable electricity wastage and carbon footprint across institutional buildings.
+
+Campus Sentinel is a unified, multi-camera Edge Artificial Intelligence (Edge AI) surveillance platform designed to transform existing campus video streams into an active, privacy-preserving analytical infrastructure. Smart campus surveillance spans a wide range of potential video analytics applications:
+
+\begin{itemize}
+    \item Automated Attendance and Crowd Counting
+    \item Vehicle Tracking and License Plate Recognition
+    \item Fire and Smoke Hazard Detection
+    \item Physical Altercation and Violence Detection
+    \item Examination Malpractice Monitoring
+    \item Restricted Perimeter Intrusion Detection
+    \item Classroom Electricity Wastage Monitoring
+\end{itemize}
+
+Among these candidates, Campus Sentinel selects and implements \textbf{three high-priority modules} tailored to daily academic and estate operations: (1) Exam Malpractice Detection, (2) Restricted Perimeter Security, and (3) Alert-Only Classroom Energy Wastage Monitoring. All vision inference, tracking, forensic clip encoding, and SQLite logging execute locally on campus edge hardware via isolated multiprocessing pipelines.
+
+\section{Motivation}
+
+Three operational challenges observed in academic institutions directly motivated the architecture of Campus Sentinel:
+
+\begin{enumerate}
+    \item \textbf{Scalable, Auditable Examination Invigilation:} Large examination halls seat dozens of students simultaneously under wide-angle ceiling cameras. Manual invigilation struggles to cover every row continuously, while naive computer-vision prototypes suffer from unacceptable false-positive rates when students naturally look down to write on answer scripts or sit at wide-angle frame edges, or when a patrolling invigilator walks down an aisle.
+    \item \textbf{Proactive Perimeter Protection Without Cloud Latency:} Restricted campus zones such as terraces, server rooms, and after-hours laboratories require immediate intruder detection, loitering escalation, and false-alarm suppression against wind-blown foliage or shadows without incurring recurring cloud API costs.
+    \item \textbf{Quantifiable Classroom Energy Auditing:} Lighting and ceiling fans left running in empty lecture halls waste substantial electricity. Even before physical IoT smart-relay hardware is wired into building distribution boards, institutions require accurate, alert-only wastage detection that quantifies real-time energy loss in Watt-hours (\texttt{Wh}) and kilowatt-hours (\texttt{kWh}) alongside visual evidence.
+\end{enumerate}
+
+\section{Contributions of the Work}
+
+Campus Sentinel implements the following verified features directly across \texttt{run.py}, \texttt{core/}, and \texttt{ui/templates/index.html}:
+
+\begin{itemize}
+    \item \textbf{Parallel Multi-Camera Processing:} Runs each camera in its own OS process (\texttt{CameraPipeline}) linked to a FastAPI web server via bounded queues, while local MP4 test videos initialize paused on Frame~0 until started.
+    \item \textbf{Exam Malpractice Detection:} Tracks students with \texttt{yolov8n-pose.pt} \cite{bib:yolov8,bib:yolopose} and ByteTrack \cite{bib:bytetrack}, skips edge-clipped or low-confidence detections, learns each student's normal head posture over 15 frames, flags sustained 1.8\,s head turns, backward turns, or arm reaches with suspect-only boxes, and excludes one patrolling invigilator.
+    \item \textbf{Restricted Perimeter Security:} Uses \texttt{MotionGator} background filtering \cite{bib:mog2} (waking at least once every 25 frames) with \texttt{yolov8n.pt} to detect people entering restricted polygon zones and escalate stays exceeding 3.0\,s from \texttt{INTRUSION} to \texttt{LOITERING}.
+    \item \textbf{Classroom Energy Wastage Alerts:} Checks whether room lights ($\ge 65.0$\,Lux) or upper-frame ceiling fans remain active in empty rooms; after a 5.0\,s grace period, triggers an \texttt{ENERGY WASTAGE} alert and continuously tracks wasted \texttt{Wh} and \texttt{kWh}.
+    \item \textbf{Evidence Clip Export and Web Dashboard:} Encodes available frames into browser-playable H.264 MP4 or WebM clips via FFmpeg, logs snapshots and alerts across four SQLite tables (\texttt{campus.sqlite3}), and streams live updates to the web dashboard.
+\end{itemize}
+
+\section{Organisation of the Report}
+
+The remainder of this report is organized as follows. Chapter~2 reviews relevant literature in real-time pose estimation, multi-object tracking, background subtraction, and smart-campus surveillance, identifying key research gaps. Chapter~3 formalizes the problem statement and engineering objectives. Chapter~4 specifies functional, non-functional, hardware, and software requirements. Chapter~5 details the multiprocessing system architecture, data flow, and database schema. Chapter~6 presents the algorithmic implementation across all three modules, forensic clip export, and the web dashboard. Chapter~7 summarizes experimental results, compute optimization metrics, and live UI validation. Chapter~8 concludes the work and outlines potential future enhancements, followed by the Bibliography and Appendices.

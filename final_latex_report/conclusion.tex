@@ -1,0 +1,18 @@
+\chapter{Conclusion \& Future Enhancements}
+
+\section{Conclusion}
+
+Campus Sentinel successfully transforms passive institutional CCTV feeds into an integrated, multi-process Edge AI platform covering Examination Academic Integrity, Restricted Perimeter Security, and Alert-Only Classroom Energy Wastage Monitoring. Executed completely on local hardware via isolated \texttt{multiprocessing} pipelines (\texttt{CameraPipeline}) and a FastAPI/WebSocket command center (\texttt{run.py}), the completed implementation resolves the core reliability challenges encountered in earlier prototypes.
+
+Specifically, eliminating false-positive downward-gaze and occluded-wrist rules in favor of a frame-border/keypoint-quality guard, 15-frame per-student personal baseline calibration, 1.8\,s wall-clock persistence with flicker grace, suspect-only overlays, and a perspective-aware Single-Invigilator Roaming Tracker yields clean, actionable exam monitoring. Likewise, MOG2 \texttt{MotionGator} gating reduces CPU utilization on stationary perimeter and empty classroom scenes, while alert-only energy monitoring quantifies real-time empty-room power waste in \texttt{Wh} and \texttt{kWh} without requiring external relay wiring. Universal short-clip H.264/WebM export and SQLite logging ensure every incident is backed by verifiable, browser-playable forensic evidence.
+
+\section{Future Enhancements}
+
+The modular architecture of Campus Sentinel supports several optional future enhancements beyond the completed scope of this mini-project:
+
+\begin{itemize}
+    \item \textbf{Automated IoT Smart-Relay Control (MQTT / ESP32):} Integrate physical smart relays and contactor modules over a local MQTT broker so \texttt{ENERGY\_WASTAGE} alerts can optionally trigger automated lighting and fan power cut-offs after administrative confirmation or scheduled campus hours.
+    \item \textbf{Cross-Camera Person Re-Identification (Re-ID):} Incorporate lightweight appearance embeddings alongside ByteTrack to track an intruder or roaming invigilator seamlessly across overlapping front and rear hall cameras.
+    \item \textbf{GPU TensorRT / ONNX Runtime Acceleration:} Export \texttt{yolov8n-pose.pt} and \texttt{yolov8n.pt} to TensorRT FP16 or ONNX Runtime engines to scale from 4 concurrent streams to 16+ campus feeds per edge node.
+    \item \textbf{Role-Based Access Control and Notification Gateways:} Add JWT authentication for exam controllers and estate managers, alongside automated Telegram/email digest dispatch for high-severity alerts.
+\end{itemize}

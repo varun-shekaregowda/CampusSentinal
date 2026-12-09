@@ -1,0 +1,105 @@
+\chapter{System Design \& Methodology}
+
+This chapter presents the high-level multiprocessing architecture, inter-process communication (IPC) topology, agile iterative methodology, and relational database design implemented in Campus Sentinel.
+
+\section{System Architecture}
+
+Campus Sentinel separates video ingestion and neural inference from asynchronous web serving through a multi-process hub-and-spoke design implemented across \texttt{run.py} and \texttt{core/inference.py}. Figure~\ref{fig:arch-diagram} illustrates the complete end-to-end architecture.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\textwidth]{images/arch_diagram.png}
+    \caption{Campus Sentinel Multiprocessing Architecture and IPC Data Flow}
+    \label{fig:arch-diagram}
+\end{figure}
+
+\subsection{High Level Design}
+
+At server startup (\texttt{@app.on\_event("startup")} in \texttt{run.py}), \texttt{ConfigManager} loads camera definitions from \texttt{storage/config.json} and invokes \texttt{start\_camera\_process(cam)} for each active stream. Each camera runs inside an isolated \texttt{multiprocessing.Process} executing \texttt{run\_camera\_process()}, which instantiates \texttt{CameraPipeline}. Within each worker process, a capture/display loop (\texttt{run()}) and a background AI thread (\texttt{inference\_loop()}) decouple frame decoding and HUD rendering from YOLO inference.
+
+Four bounded \texttt{multiprocessing.Queue} channels mediate all IPC with the FastAPI process:
+\begin{itemize}
+    \item \texttt{frame\_queues[cam\_id]} (\texttt{maxsize=1}): Transfers annotated $1280\times 720$ BGR frames with drop-oldest semantics to \texttt{generate\_video\_stream()}, which encodes JPEGs (quality 90) inside \texttt{asyncio.to\_thread()} for MJPEG streaming at \texttt{/video\_feed/\{cam\_id\}}.
+    \item \texttt{status\_queues[cam\_id]} (\texttt{maxsize=1}): Publishes playback state (\texttt{frame}, \texttt{total}, \texttt{paused}, \texttt{fps}, \texttt{is\_capturing}) and live telemetry (\texttt{occupancy}, \texttt{lux\_level}, \texttt{fans\_active}, \texttt{active\_watts}, \texttt{wasted\_wh}, \texttt{wasted\_kwh}, \texttt{energy\_status}, \texttt{active\_alerts}).
+    \item \texttt{command\_queues[cam\_id]}: Delivers UI actions (\texttt{play}, \texttt{pause}, \texttt{seek}, \texttt{speed}, \texttt{capture}, \texttt{stop\_capture}, \texttt{clear}, \texttt{shutdown}).
+    \item \texttt{alert\_queue} (shared): Collects finalized incident payloads from all camera processes so \texttt{broadcast\_alerts()} enriches them with cached camera telemetry and pushes them over \texttt{/ws/alerts} alongside 1.0\,s periodic telemetry frames.
+\end{itemize}
+
+\subsection{Low Level Design}
+
+\subsubsection{Database Schema Design}
+Forensic logs and cumulative energy wastage statistics are persisted by \texttt{EventManager} (\texttt{core/event\_manager.py}) in \texttt{storage/db/campus.sqlite3} using four relational tables, depicted in Figure~\ref{fig:db-schema}:
+\begin{enumerate}
+    \item \texttt{events}: Unified log (\texttt{id}, \texttt{timestamp}, \texttt{cam\_id}, \texttt{event\_type}, \texttt{description}, \texttt{screenshot\_path}, \texttt{nvr\_playback\_url}, \texttt{video\_path}) consumed by \texttt{/api/events} and the Incident Modal.
+    \item \texttt{security\_events}: Module~2 perimeter logs (\texttt{zone\_id}, \texttt{zone\_name}, \texttt{event\_type}, \texttt{track\_id}, \texttt{detail}, \texttt{snapshot\_path}, \texttt{severity}, \texttt{created\_at}), automatically mirrored to \texttt{events}.
+    \item \texttt{energy\_events}: Module~3 wastage logs (\texttt{room\_name}, \texttt{status}, \texttt{occupancy\_count}, \texttt{illumination\_val}, \texttt{empty\_duration\_sec}, \texttt{kwh\_saved}, \texttt{relay\_triggered}, \texttt{detail}, \texttt{created\_at}), mirrored to \texttt{events}.
+    \item \texttt{energy\_summary}: Singleton summary row (\texttt{id = 1}) tracking \texttt{total\_cutoffs} (reused without breaking schema to count cumulative wastage alerts), \texttt{total\_seconds\_saved}, \texttt{total\_kwh\_saved}, and \texttt{last\_updated}.
+\end{enumerate}
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\textwidth]{images/db_schema.png}
+    \caption{SQLite Relational Schema in \texttt{storage/db/campus.sqlite3}}
+    \label{fig:db-schema}
+\end{figure}
+
+\subsubsection{REST and WebSocket Interface Design}
+Table~\ref{tab:api-routes} summarizes the FastAPI endpoints exposed by \texttt{run.py}.
+
+\begin{table}[H]
+    \centering
+    \caption{FastAPI REST and WebSocket Endpoints (\texttt{run.py})}
+    \label{tab:api-routes}
+    \footnotesize
+    \begin{tabular}{|p{2.9cm}|p{4.9cm}|p{6.2cm}|}
+        \hline
+        \textbf{Method} & \textbf{Route} & \textbf{Function} \\
+        \hline
+        \texttt{GET} & \texttt{/} & Renders the command-center dashboard (\texttt{index.html}) \\
+        \hline
+        \texttt{GET/POST/PUT/DEL} & \texttt{/api/cameras[/\{cam\_id\}]} & CRUD camera provisioning and live worker restart \\
+        \hline
+        \texttt{POST} & \texttt{/api/upload\_video} & Uploads local MP4 test videos into \texttt{storage/} \\
+        \hline
+        \texttt{POST} & \texttt{/api/cameras/\{cam\_id\}\allowbreak{}/control} & Sends \texttt{play}, \texttt{pause}, \texttt{seek}, \texttt{speed}, \texttt{capture} \\
+        \hline
+        \texttt{POST} & \texttt{/api/clear\_warning/\allowbreak{}\{cam\_id\}/\{id\}} & Clears suspect registry and confirmed Red lock \\
+        \hline
+        \texttt{GET} & \texttt{/api/cameras/\{cam\_id\}\allowbreak{}/status} & Returns latest playback and module telemetry \\
+        \hline
+        \texttt{GET} & \texttt{/api/events} & Fetches latest 50 unified incidents from SQLite \\
+        \hline
+        \texttt{GET} & \texttt{/api/energy/summary}, \texttt{/events} & Returns cumulative wastage summary and energy logs \\
+        \hline
+        \texttt{GET} & \texttt{/api/security/events} & Returns recent perimeter intrusion and loitering logs \\
+        \hline
+        \texttt{GET} & \texttt{/api/clips}, \texttt{/clips/\{filename\}} & Lists and streams browser-playable MP4/WebM clips \\
+        \hline
+        \texttt{GET} & \texttt{/video\_feed/\{cam\_id\}} & Multipart MJPEG live camera video stream \\
+        \hline
+        \texttt{WS} & \texttt{/ws/alerts} & Handshake (\texttt{EDGE LIVE}), real-time alerts, 1.0\,s telemetry \\
+        \hline
+    \end{tabular}
+\end{table}
+
+\section{Methodology}
+
+An iterative, empirical engineering methodology was followed throughout the development of Campus Sentinel. Initial single-camera YOLOv8 pose detection was extended with multi-process FastAPI streaming, perimeter/energy modules, and SQLite persistence, followed by live multi-camera evaluation on actual classroom and examination footage (\texttt{storage/config.json}) to systematically eliminate real-world failure modes. Each bottleneck observed in live evaluation---wide-angle edge-seat false positives, downward-writing alerts, aisle-walking invigilator misses, browser \texttt{mp4v} decoding failures, and ungrounded hardware relay labels---was resolved through targeted algorithmic calibration and verified via unit assertions before final integration.
+
+\section{Data Flow Diagrams}
+
+Figures~\ref{fig:exam-flow} and~\ref{fig:motiongator-flow} depict the internal processing flows for the Examination Integrity module and the \texttt{MotionGator} CPU-gating subsystem, respectively.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\textwidth]{images/exam_pipeline_flow.png}
+    \caption{Exam Malpractice Analysis and Invigilator Exclusion Data Flow}
+    \label{fig:exam-flow}
+\end{figure}
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.95\textwidth]{images/motiongator_flow.png}
+    \caption{\texttt{MotionGator} MOG2 Background Subtraction and Heartbeat Gating Flow}
+    \label{fig:motiongator-flow}
+\end{figure}

@@ -1,0 +1,19 @@
+\chapter{Problem Statement and Objectives}
+
+\section{Problem Statement}
+
+Existing campus CCTV infrastructures operate passively, requiring manual human monitoring across examination halls, restricted zones, and classrooms while offering no automated detection of academic malpractice, perimeter loitering, or unoccupied-room electricity wastage. Conversely, naive single-stream AI prototypes suffer from high false-positive rates on normal writing posture, perspective distortion on wide-angle camera edges, misclassification of standing students versus patrolling invigilators, CPU saturation on static scenes, and broken or delayed forensic clip playback in web browsers.
+
+Therefore, there is a clear engineering need for a unified, multi-process Edge AI surveillance platform that executes reliably on local campus hardware, eliminates false positives through per-student baseline calibration and perspective-aware invigilator tracking, optimizes CPU utilization via motion gating, quantifies empty-room energy wastage in real time without hardware dependencies, and delivers instant browser-playable evidence clips alongside a clean command-center interface.
+
+\section{Objectives}
+
+The main objectives achieved in Campus Sentinel are as follows:
+
+\begin{enumerate}
+    \item \textbf{Isolated Multi-Camera Streaming:} Run each camera stream in an independent OS process (\texttt{CameraPipeline}) managed by a FastAPI server (\texttt{run.py}) for smooth MJPEG video and real-time WebSocket alerts.
+    \item \textbf{Calibrated Exam Monitoring:} Detect sustained head turns, backward turns, and cross-desk arm reaches using 15-frame personal baseline calibration, 1.8\,s persistence, suspect-only overlays, and a single patrolling invigilator tracker.
+    \item \textbf{Motion-Gated Perimeter Security:} Skip unnecessary YOLO checks on quiet scenes using \texttt{MotionGator}, verify restricted polygon zone entry, and escalate stays longer than 3.0\,s to \texttt{LOITERING}.
+    \item \textbf{Alert-Only Energy Wastage Tracking:} Monitor lighting ($\ge 65.0$\,Lux) and spinning ceiling fans in unoccupied rooms ($>5.0$\,s empty) and compute live energy wasted in \texttt{Wh} and \texttt{kWh}.
+    \item \textbf{Playable Evidence Clips and Dashboard:} Save short or long H.264/WebM incident clips via FFmpeg, store logs in SQLite, and provide a responsive dark dashboard with paused Frame~0 video startup.
+\end{enumerate}

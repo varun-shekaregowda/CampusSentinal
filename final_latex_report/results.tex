@@ -1,0 +1,99 @@
+\chapter{Results}
+
+This chapter presents live operational screenshots of the Campus Sentinel command-center dashboard, compute-gating and calibration ablation visualizations, and deterministic verification results across all three operational modules and the forensic clip exporter.
+
+\section{Working Screenshots}
+
+Figures~\ref{fig:ui-overview} through~\ref{fig:ui-incident} demonstrate the end-to-end command-center interface (\texttt{EDGE AI // COMMAND CENTER}) served at \texttt{http://localhost:8000}. Local MP4 evaluation feeds initialize paused on Frame~0 with dark-gradient tile headers, while active telemetry updates over \texttt{/ws/alerts} alongside the animated \texttt{EDGE LIVE} indicator, \texttt{Play All / Pause All} toggle, \texttt{Alert-Only Monitoring} sidebar, and mode-accurate status pills (\texttt{MALPRACTICE DETECTED}, \texttt{INTRUSION DETECTED}, and \texttt{ENERGY WASTAGE}).
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\linewidth]{images/ui_dashboard_overview.png}
+    \caption{Multi-Camera Obsidian Command-Center Dashboard (\texttt{EDGE AI // COMMAND CENTER}) with \texttt{EDGE LIVE} Telemetry and \texttt{Alert-Only Monitoring} Sidebar}
+    \label{fig:ui-overview}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\linewidth]{images/ui_exam_sentinel.png}
+    \caption{Exam Hall Front (\texttt{EXAM\_FRONT}) Showing Cyan \texttt{INVIGILATOR} Badge and Suspect-Only \texttt{HEAD TURN} Rendering}
+    \label{fig:ui-exam}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\linewidth]{images/ui_security_intrusion.png}
+    \caption{Perimeter Security Mode Showing Restricted-Zone Polygon ROI and \texttt{INTRUSION DETECTED} / \texttt{LOITERING} Alert}
+    \label{fig:ui-security}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\linewidth]{images/ui_energy_wastage.png}
+    \caption{Smart Classroom (\texttt{ENERGY}) Showing Non-Overlapping Wastage HUD (\texttt{Wh}/\texttt{kWh}), \texttt{Alert-Only Monitoring} Label, and \texttt{ENERGY WASTAGE} Status Pill}
+    \label{fig:ui-energy}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\linewidth]{images/ui_incident_modal.png}
+    \caption{Incident Evidence Modal Displaying High-Resolution Snapshot and Browser-Playable H.264 Event Evidence Clip}
+    \label{fig:ui-incident}
+\end{figure}
+
+\FloatBarrier
+\section{Performance Visualization}
+
+Figure~\ref{fig:perf-comparison} summarizes live CPU measurements across the configured evaluation streams. On the left, \texttt{MotionGator} reduces YOLO invocations from $100\%$ to \texttt{49.6\%} on Terrace Security, \texttt{34.0\%} on Room Energy, and \texttt{4.4\%} on stationary scenes via the $1/25$ failsafe heartbeat. On the right, measured average processing latency drops from \texttt{139.4\,ms} to \texttt{63.7\,ms/frame} (\texttt{15.7\,FPS}) on Security and from \texttt{83.2\,ms} to \texttt{66.0\,ms/frame} (\texttt{15.2\,FPS}) on Energy, while Exam pose tracking runs continuously at \texttt{156.3\,ms/frame} (\texttt{6.4\,FPS}).
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\textwidth]{images/performance_comparison.png}
+    \caption{Compute Reduction via \texttt{MotionGator} and Measured Edge Latency by Module}
+    \label{fig:perf-comparison}
+\end{figure}
+
+\FloatBarrier
+\section{Result Analysis}
+
+\subsection{Module Verification and Calibrated Threshold Validation}
+Table~\ref{tab:verification-results} summarizes the deterministic unit and integration checks executed against the live Campus Sentinel codebase.
+
+\begin{table}[H]
+    \centering
+    \caption{Verification Summary Across Campus Sentinel Modules}
+    \label{tab:verification-results}
+    \renewcommand{\arraystretch}{1.04}
+    \footnotesize
+    \begin{tabular}{|p{3.4cm}|p{5.6cm}|p{5.0cm}|}
+        \hline
+        \textbf{Test Scenario} & \textbf{Condition Evaluated} & \textbf{Observed Outcome} \\
+        \hline
+        Border-Clipped Student & \texttt{box=(20,240,120,420)} ($x_1 < 45$) with extreme wrist/pose offsets & Skipped by border guard; \texttt{suspicion\_level = 0.0} \\
+        \hline
+        Constant 3/4 Angle Seat & Student sitting steadily at normalized offset $0.22$ for 60 frames & Learned in 15-frame baseline; stays at $0\%$ (no false alert) \\
+        \hline
+        Sustained Center Peek & $\Delta_{\text{offset}} = +0.32$ held for $2.0$\,s ($\text{trigger\_sec} = 1.8$\,s) & Escalates cleanly to \texttt{CONFIRMED} Red and locks until cleared \\
+        \hline
+        Aisle-Walking Invigilator & Walking straight toward camera ($y_2: 340\to 450$, $h: 150\to 240$) & Locked as single \texttt{active\_invigilator\_id} with cyan pill \\
+        \hline
+        Standing Desk Student & Stationary student standing at bench with $<6$\,px jitter & Rejected by \texttt{foot\_span} / \texttt{path\_length}; not locked as invigilator \\
+        \hline
+        Perimeter Intrusion \& Loiter & Footpoint enters polygon ROI (\texttt{disp} $\ge 15$\,px) and dwells $>3.0$\,s & Triggers \texttt{INTRUSION} $\to$ \texttt{LOITERING}, 5\,s debounce, clip + crop \\
+        \hline
+        Short-Clip H.264 Export & 60-frame (3\,s @ 20\,FPS) export via \texttt{write\_browser\_\allowbreak{}playable\_clip()} & Validated $5116$\,B \texttt{.mp4}, \texttt{ffprobe} codec \texttt{h264} \\
+        \hline
+        Local Video Startup & All four local MP4 feeds in \texttt{storage/config.json} & Initialized \texttt{paused=True} with Frame~0 pushed to UI \\
+        \hline
+    \end{tabular}
+\end{table}
+
+\subsection{Key Engineering Takeaways}
+\vspace{-4pt}
+{\small
+\begin{enumerate}[leftmargin=*,nosep,itemsep=2pt]
+    \item \textbf{Wall-Clock Persistence Prevents CPU Stalling:} Measuring temporal persistence using elapsed wall-clock $\Delta t$ (\texttt{trigger\_sec = 1.8}\,s, \texttt{FLICKER\_GRACE\_SEC = 0.25}\,s) eliminates stalls caused by variable CPU inference rates, ensuring genuine peeks escalate smoothly from Amber ($\ge 35\%$) to Red ($100\%$).
+    \item \textbf{Universal Baseline Calibration Eliminates Wide-Angle Bias:} Because every seat under a front wide-angle lens exhibits a different static viewing angle, calibrating each student's neutral offset over 15 frames and evaluating $\Delta_{\text{offset}}$ isolates true behavioral turns from static seating geometry.
+    \item \textbf{Atomic H.264 Export Guarantees Browser Playback:} Piping raw BGR frames to FFmpeg (\texttt{libx264}, \texttt{yuv420p}, \texttt{+faststart}) with temporary-file atomic replacement ensures both short 3\,s clips and longer incident recordings decode immediately in the Incident Modal across Exam, Security, and Energy events.
+\end{enumerate}
+}

@@ -1,4 +1,26 @@
-venv/
+# Python & Environments
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
+venv/
+.venv/
+
+# OS & Temp Media
+Thumbs.db
+.DS_Store
+*.tmp.mp4
+*.tmp.webm
+
+# LaTeX Intermediate Build Artifacts
+final_latex_report/*.aux
+final_latex_report/*.log
+final_latex_report/*.toc
+final_latex_report/*.lof
+final_latex_report/*.lot
+final_latex_report/*.out
+final_latex_report/*.bbl
+final_latex_report/*.blg
+final_latex_report/*.fls
+final_latex_report/*.fdb_latexmk
+final_latex_report/*.synctex.gz

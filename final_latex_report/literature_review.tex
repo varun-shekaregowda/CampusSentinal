@@ -1,0 +1,29 @@
+\chapter{Literature Survey}
+
+The design of Campus Sentinel builds upon recent advances in single-stage object detection, multi-person pose estimation, multi-object association, adaptive background modeling, and asynchronous edge web architectures.
+
+\section{Existing Work}
+
+\subsection{Real-Time Object Detection and Multi-Person Pose Estimation}
+Modern vision-based surveillance relies heavily on single-stage Convolutional Neural Network (CNN) architectures that predict bounding coordinates and class probabilities in a single forward pass. Jocher et al.~\cite{bib:yolov8} introduced Ultralytics YOLOv8, which adopts an anchor-free decoupled head and C2f backbone blocks to achieve low-latency CPU and GPU inference on commodity hardware. Extending single-stage detection to human skeletal geometry, YOLO-Pose~\cite{bib:yolopose} demonstrated that 17-keypoint COCO pose estimation can be jointly regressed alongside person bounding boxes without requiring a separate per-crop inference stage. Unlike two-stage top-down pipelines that run a separate pose network on every cropped person---causing latency to scale linearly with classroom occupancy---single-pass pose estimation maintains nearly constant frame latency even in crowded examination halls.
+
+\subsection{Multi-Object Tracking Under Occlusion}
+Assigning consistent identities to detected individuals across consecutive frames is essential for temporal persistence and dwell-time analytics. Zhang et al.~\cite{bib:bytetrack} proposed ByteTrack, a motion-based multi-object tracker that associates both high-confidence and low-confidence detection boxes with Kalman-filtered tracklets. Retaining low-confidence boxes enables ByteTrack to preserve track identities during partial desk occlusion or overlapping movement, making it significantly more resilient than naive IoU-only matching while avoiding the heavy computational overhead of deep appearance Re-ID embeddings on edge CPUs.
+
+\subsection{Adaptive Background Modeling for Edge Compute Gating}
+Continuous deep-learning inference across static perimeter or empty classroom feeds wastes substantial CPU cycles. Zivkovic and van der Heijden~\cite{bib:mog2} formulated an improved Mixture of Gaussians (MOG2) background subtraction algorithm that dynamically selects the number of Gaussian components per pixel and distinguishes foreground motion from cast shadows. Combined with morphological filtering in OpenCV~\cite{bib:opencv}, MOG2 provides a lightweight pre-filter capable of gating expensive neural inference when a scene is stationary.
+
+\subsection{Asynchronous Edge Telemetry and Embedded Persistence}
+Real-time multi-camera dashboards require non-blocking I/O between inference producers and browser clients. FastAPI~\cite{bib:fastapi}, built atop Starlette and ASGI/Uvicorn, enables concurrent HTTP MJPEG streaming and persistent WebSocket telemetry delivery without spawning heavy enterprise web servers. For local forensic persistence, SQLite~\cite{bib:sqlite} provides an embedded, serverless relational engine capable of concurrent multi-thread and multi-process writes with configurable lock timeouts.
+
+\section{Identified Research Gaps}
+
+Reviewing prior academic prototypes and naive vision heuristics revealed five critical gaps that Campus Sentinel directly resolves:
+
+\begin{enumerate}
+    \item \textbf{False Alerts on Normal Exam Writing:} Earlier exam rules flagged downward head movement or wrists hidden under desks, causing constant false alarms when honest students wrote normally.
+    \item \textbf{Camera-Edge Distortion:} Wide-angle ceiling cameras make students sitting near the left and right sides look angled even when facing straight ahead, or partially clip them at the frame border.
+    \item \textbf{Confusing Standing Students with Invigilators:} Simple shape rules ($h > 1.7w$) wrongly classify any student standing briefly at a desk as an invigilator while missing a real invigilator walking straight toward the camera.
+    \item \textbf{Multi-Camera Lag and Unplayable Clips:} Running multiple cameras inside a single Python process causes severe lag, while default OpenCV video codecs (\texttt{mp4v}) do not play in standard web browsers.
+    \item \textbf{Hardware Dependency in Energy Monitoring:} Existing energy prototypes assume IoT smart relays are already wired into electrical panels, whereas campuses need software-only wastage alerts that work directly on existing CCTV cameras.
+\end{enumerate}
